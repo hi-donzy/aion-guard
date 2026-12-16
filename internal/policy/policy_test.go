@@ -188,4 +188,14 @@ func TestEvaluateSimulationAndSecretRedaction(t *testing.T) {
 	if res.Decision != policy.DecisionAllow {
 		t.Fatalf("expected ALLOW for taint-allowed inference host, got %s", res.Decision)
 	}
+
+	// Host with explicit :port normalizes cleanly.
+	res = pf.Evaluate("api.openai.com:443", true)
+	if res.Decision != policy.DecisionAllow || res.Host != "api.openai.com" {
+		t.Fatalf("expected ALLOW for api.openai.com:443, got %+v", res)
+	}
+	res = pf.Evaluate("api.github.com:443", false)
+	if res.Decision != policy.DecisionPhantomInject || res.Host != "api.github.com" {
+		t.Fatalf("expected PHANTOM_INJECT for api.github.com:443, got %+v", res)
+	}
 }

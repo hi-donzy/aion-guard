@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 )
@@ -205,7 +206,11 @@ func (p PolicyFile) Evaluate(host string, tainted bool) EvaluationResult {
 }
 
 func normalizeHost(h string) string {
-	return strings.Trim(strings.ToLower(strings.TrimSpace(h)), "[]")
+	trimmed := strings.TrimSpace(h)
+	if hostPart, _, err := net.SplitHostPort(trimmed); err == nil {
+		trimmed = hostPart
+	}
+	return strings.Trim(strings.ToLower(trimmed), "[]")
 }
 
 func normalizeHostSet(hosts []string) map[string]bool {

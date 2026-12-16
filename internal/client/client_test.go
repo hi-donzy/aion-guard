@@ -150,7 +150,7 @@ func TestTLS13ExclusiveCAPinning(t *testing.T) {
 }
 
 func TestPlaintextLoopbackPolicy(t *testing.T) {
-	if _, err := client.New(client.Config{Remote: "http://192.168.1.50:8080"}); err == nil {
+	if _, err := client.New(client.Config{Remote: "http://203.0.113.10:8080"}); err == nil {
 		t.Fatal("expected non-loopback http:// to be rejected")
 	}
 	if _, err := client.New(client.Config{Remote: "ftp://127.0.0.1:21"}); err == nil {
@@ -376,5 +376,15 @@ func TestEndpointsAndGateEventsQuery(t *testing.T) {
 	var apiErr *client.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized || !strings.Contains(apiErr.Error(), "unauthorized") {
 		t.Fatalf("expected 401 APIError, got %v", err)
+	}
+
+	// Verify APIError.RawBody truncation at 512 bytes.
+	longErr := &client.APIError{
+		StatusCode: http.StatusBadGateway,
+		RawBody:    strings.Repeat("x", 1024),
+	}
+	msg := longErr.Error()
+	if !strings.HasSuffix(msg, "...") || len(msg) > 540 {
+		t.Fatalf("expected truncated RawBody error, got len=%d", len(msg))
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -66,14 +67,12 @@ func main() {
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	cfg := defaultGlobalConfig()
 	rootFS := flag.NewFlagSet("aion-guard", flag.ContinueOnError)
-	rootFS.SetOutput(stderr)
+	rootFS.SetOutput(io.Discard)
 	bindGlobalFlags(rootFS, &cfg)
-	rootFS.Usage = func() {
-		printUsage(stderr)
-	}
 
 	if err := rootFS.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printUsage(stderr)
 			return nil
 		}
 		return err
@@ -122,7 +121,7 @@ func printUsage(w io.Writer) {
 
 func runVersion(cfg globalConfig, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	bindGlobalFlags(fs, &cfg)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -138,17 +137,24 @@ func runVersion(cfg globalConfig, args []string, stdout, stderr io.Writer) error
 }
 
 type statusSummary struct {
-	Remote     string                      `json:"remote"`
-	Health     *client.HealthResponse      `json:"health"`
-	Arch       *client.ArchitectureResponse `json:"architecture"`
-	Rings      []client.RingIdentity       `json:"rings"`
-	Approvals  []client.ApprovalRequest    `json:"approvals"`
-	GateEvents *client.GateEventsResponse  `json:"gate_events"`
+	Remote           string                       `json:"remote"`
+	Health           *client.HealthResponse       `json:"health"`
+	Arch             *client.ArchitectureResponse `json:"architecture"`
+	Rings            []client.RingIdentity        `json:"rings"`
+	ApprovalsStatus  string                       `json:"approvals_status"`
+	Approvals        []client.ApprovalRequest     `json:"approvals,omitempty"`
+	GateEventsStatus string                       `json:"gate_events_status"`
+	GateEvents       *client.GateEventsResponse   `json:"gate_events,omitempty"`
+}
+
+func isForbiddenErr(err error) bool {
+	var apiErr *client.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden
 }
 
 func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	bindGlobalFlags(fs, &cfg)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -174,22 +180,34 @@ func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, std
 	if err != nil {
 		return fmt.Errorf("rings: %w", err)
 	}
-	approvals, err := cli.Approvals(ctx)
-	if err != nil {
-		return fmt.Errorf("approvals: %w", err)
-	}
-	gateEvents, err := cli.GateEvents(ctx, client.EventQuery{Limit: 10})
-	if err != nil {
-		return fmt.Errorf("gate events: %w", err)
-	}
 
 	summary := statusSummary{
-		Remote:     cli.BaseURL(),
-		Health:     health,
-		Arch:       arch,
-		Rings:      rings,
-		Approvals:  approvals,
-		GateEvents: gateEvents,
+		Remote:           cli.BaseURL(),
+		Health:           health,
+		Arch:             arch,
+		Rings:            rings,
+		ApprovalsStatus:  "ok",
+		GateEventsStatus: "ok",
+	}
+
+	approvals, err := cli.Approvals(ctx)
+	if err != nil {
+		if !isForbiddenErr(err) {
+			return fmt.Errorf("approvals: %w", err)
+		}
+		summary.ApprovalsStatus = "admin_required"
+	} else {
+		summary.Approvals = approvals
+	}
+
+	gateEvents, err := cli.GateEvents(ctx, client.EventQuery{Limit: 10})
+	if err != nil {
+		if !isForbiddenErr(err) {
+			return fmt.Errorf("gate events: %w", err)
+		}
+		summary.GateEventsStatus = "admin_required"
+	} else {
+		summary.GateEvents = gateEvents
 	}
 
 	if cfg.jsonOut {
@@ -204,9 +222,17 @@ func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, std
 		fmt.Fprintf(stdout, "Gate URL:      %s\n", arch.GateURL)
 	}
 	fmt.Fprintf(stdout, "Paired Rings:  %d\n", len(rings))
-	fmt.Fprintf(stdout, "Approvals:     %d pending\n", len(approvals))
-	fmt.Fprintf(stdout, "Gate Events:   proxyEnabled=%t, nextSeq=%d, dropped=%d, recent=%d\n",
-		gateEvents.ProxyEnabled, gateEvents.NextSeq, gateEvents.Dropped, len(gateEvents.Events))
+	if summary.ApprovalsStatus != "ok" {
+		fmt.Fprintf(stdout, "Approvals:     %s (HTTP 403)\n", summary.ApprovalsStatus)
+	} else {
+		fmt.Fprintf(stdout, "Approvals:     %d pending\n", len(approvals))
+	}
+	if summary.GateEventsStatus != "ok" {
+		fmt.Fprintf(stdout, "Gate Events:   %s (HTTP 403)\n", summary.GateEventsStatus)
+	} else {
+		fmt.Fprintf(stdout, "Gate Events:   proxyEnabled=%t, nextSeq=%d, dropped=%d, recent=%d\n",
+			gateEvents.ProxyEnabled, gateEvents.NextSeq, gateEvents.Dropped, len(gateEvents.Events))
+	}
 	return nil
 }
 
@@ -239,7 +265,7 @@ func runPolicy(cfg globalConfig, args []string, stdout, stderr io.Writer) error 
 	var tainted bool
 
 	fs := flag.NewFlagSet("policy check", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	bindGlobalFlags(fs, &cfg)
 	fs.StringVar(&filePath, "f", filePath, "policy JSON file path")
 	fs.StringVar(&filePath, "file", filePath, "policy JSON file path")
@@ -308,7 +334,7 @@ func runEvents(ctx context.Context, cfg globalConfig, args []string, stdout, std
 	var interval time.Duration
 
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	bindGlobalFlags(fs, &cfg)
 	fs.IntVar(&limit, "limit", 50, "maximum number of events to fetch per request")
 	fs.Uint64Var(&since, "since", 0, "fetch events starting at sequence number")
@@ -321,6 +347,9 @@ func runEvents(ctx context.Context, cfg globalConfig, args []string, stdout, std
 			return nil
 		}
 		return err
+	}
+	if limit <= 0 {
+		return errors.New("events: --limit must be greater than 0")
 	}
 	if interval <= 0 {
 		interval = time.Second

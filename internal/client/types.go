@@ -90,7 +90,12 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("boled HTTP %d: %s", e.StatusCode, e.Message)
 	}
 	if e.RawBody != "" {
-		return fmt.Sprintf("boled HTTP %d: %s", e.StatusCode, e.RawBody)
+		body := e.RawBody
+		const maxRawErrBytes = 512
+		if len(body) > maxRawErrBytes {
+			body = body[:maxRawErrBytes] + "..."
+		}
+		return fmt.Sprintf("boled HTTP %d: %s", e.StatusCode, body)
 	}
 	return fmt.Sprintf("boled HTTP %d", e.StatusCode)
 }

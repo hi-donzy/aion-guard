@@ -195,6 +195,50 @@ func TestCLIStatus(t *testing.T) {
 	}
 }
 
+func TestCLIStatusAgentToken403Degradation(t *testing.T) {
+	const agentToken = "cli-agent-token"
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+agentToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "linux", Version: "0.2.0", Drivers: []string{"microvm"}})
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{})
+		case "/approvals", "/v2/gate/events":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "admin token required"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	var out, errBuf bytes.Buffer
+	args := []string{"status", "--remote", srvURL, "--ca-cert", caPath, "--token", agentToken}
+	if err := run(context.Background(), args, &out, &errBuf); err != nil {
+		t.Fatalf("status with agent token should degrade gracefully, got err: %v", err)
+	}
+	if !strings.Contains(out.String(), "Approvals:     admin_required") || !strings.Contains(out.String(), "Gate Events:   admin_required") {
+		t.Fatalf("expected admin_required in human status output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run(context.Background(), append(args, "--json"), &out, &errBuf); err != nil {
+		t.Fatalf("status --json with agent token err: %v", err)
+	}
+	var summary statusSummary
+	if err := json.Unmarshal(out.Bytes(), &summary); err != nil {
+		t.Fatalf("decode status json: %v", err)
+	}
+	if summary.ApprovalsStatus != "admin_required" || summary.GateEventsStatus != "admin_required" {
+		t.Fatalf("expected admin_required statuses in JSON, got %+v", summary)
+	}
+}
+
 func TestCLIPolicyCheck(t *testing.T) {
 	const sentinelSecret = "sk-cli-secret-never-print-me"
 	t.Setenv("CLI_TEST_SECRET", sentinelSecret)
@@ -358,5 +402,14 @@ func TestCLIEventsOneShotAndFollow(t *testing.T) {
 	defer mu.Unlock()
 	if len(seenSince) < 2 || seenSince[0] != 0 || seenSince[1] != 2 {
 		t.Fatalf("expected since_seq to advance from 0 to 2, got %v", seenSince)
+	}
+
+	// --limit 0 fails closed.
+	out.Reset()
+	err = run(context.Background(), []string{
+		"events", "--remote", srvURL, "--ca-cert", caPath, "--token", token, "--limit", "0",
+	}, &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "--limit must be greater than 0") {
+		t.Fatalf("expected --limit 0 error, got %v", err)
 	}
 }
