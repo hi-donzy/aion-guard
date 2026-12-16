@@ -1,0 +1,191 @@
+package policy_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hi-donzy/aion-guard/internal/policy"
+)
+
+func writePolicyTemp(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "policy.json")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLoadPolicyFileStrict(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "empty",
+			content: "   \n",
+			wantErr: "empty or null",
+		},
+		{
+			name:    "null",
+			content: "null",
+			wantErr: "empty or null",
+		},
+		{
+			name:    "unknown field",
+			content: `{"allowHosts":["api.github.com"],"unknownField":true}`,
+			wantErr: "unknown field",
+		},
+		{
+			name:    "trailing json",
+			content: `{"allowHosts":["api.github.com"]}{"extra":1}`,
+			wantErr: "trailing JSON",
+		},
+		{
+			name:    "malformed json",
+			content: `{"allowHosts": [`,
+			wantErr: "parse policy file",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writePolicyTemp(t, tc.content)
+			_, err := policy.LoadPolicyFile(path)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestValidateSecretsAndEnvReferences(t *testing.T) {
+	const sentinelSecret = "sk-real-super-secret-value-999"
+	t.Setenv("AION_TEST_API_KEY", sentinelSecret)
+
+	validPath := writePolicyTemp(t, `{
+		"allowHosts": ["api.github.com"],
+		"inferenceHosts": ["api.openai.com"],
+		"taintedPaths": [".env"],
+		"taintAllowedHosts": ["api.openai.com"],
+		"secrets": [
+			{
+				"header": "Authorization",
+				"placeholder": "Bearer PHANTOM_OPENAI",
+				"realValue": "Bearer ${AION_TEST_API_KEY}",
+				"allowedHosts": ["api.openai.com"]
+			},
+			{
+				"header": "X-Custom-Key",
+				"placeholder": "PHANTOM_CUSTOM",
+				"realValue": "env:AION_TEST_API_KEY",
+				"allowedHosts": ["api.github.com"]
+			}
+		]
+	}`)
+
+	pf, err := policy.LoadPolicyFile(validPath)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile valid: %v", err)
+	}
+	if err := pf.Validate(true); err != nil {
+		t.Fatalf("Validate(checkEnv=true) failed: %v", err)
+	}
+
+	// Unset env var fails when checkEnv=true, passes syntax check when checkEnv=false.
+	unsetPF := policy.PolicyFile{
+		AllowHosts: []string{"api.openai.com"},
+		Secrets: []policy.PolicySecretItem{
+			{
+				Header:       "Authorization",
+				Placeholder:  "PHANTOM",
+				RealValue:    "${AION_UNSET_TEST_VAR}",
+				AllowedHosts: []string{"api.openai.com"},
+			},
+		},
+	}
+	if err := unsetPF.Validate(false); err != nil {
+		t.Fatalf("Validate(checkEnv=false) should allow unset env var, got %v", err)
+	}
+	if err := unsetPF.Validate(true); err == nil || !strings.Contains(err.Error(), "AION_UNSET_TEST_VAR") {
+		t.Fatalf("expected unset env var error, got %v", err)
+	}
+
+	// Syntax errors in env references fail even when checkEnv=false.
+	badRefs := []policy.PolicySecretItem{
+		{Header: "Authorization", Placeholder: "P", RealValue: "", AllowedHosts: []string{"a.com"}},
+		{Header: "Authorization", Placeholder: "P", RealValue: "env:", AllowedHosts: []string{"a.com"}},
+		{Header: "Authorization", Placeholder: "P", RealValue: "${UNTERMINATED", AllowedHosts: []string{"a.com"}},
+		{Header: "Authorization", Placeholder: "P", RealValue: "${}", AllowedHosts: []string{"a.com"}},
+		{Header: "", Placeholder: "P", RealValue: "ok", AllowedHosts: []string{"a.com"}},
+		{Header: "Authorization", Placeholder: "", RealValue: "ok", AllowedHosts: []string{"a.com"}},
+		{Header: "Authorization", Placeholder: "P", RealValue: "ok", AllowedHosts: []string{"  "}},
+	}
+	for i, item := range badRefs {
+		p := policy.PolicyFile{Secrets: []policy.PolicySecretItem{item}}
+		if err := p.Validate(false); err == nil {
+			t.Fatalf("case %d: expected validation error, got nil", i)
+		}
+	}
+}
+
+func TestEvaluateSimulationAndSecretRedaction(t *testing.T) {
+	const sentinelSecret = "sk-real-secret-must-never-leak"
+	pf := policy.PolicyFile{
+		AllowHosts:        []string{"api.github.com", "docs.example.com"},
+		InferenceHosts:    []string{"api.openai.com"},
+		TaintAllowedHosts: []string{"api.openai.com"},
+		Secrets: []policy.PolicySecretItem{
+			{
+				Header:       "Authorization",
+				Placeholder:  "Bearer PHANTOM_GH",
+				RealValue:    sentinelSecret,
+				AllowedHosts: []string{"api.github.com"},
+			},
+		},
+	}
+
+	// Allowlisted host with matching secret -> PHANTOM_INJECT without leaking RealValue.
+	res := pf.Evaluate("API.GITHUB.COM", false)
+	if res.Decision != policy.DecisionPhantomInject {
+		t.Fatalf("expected PHANTOM_INJECT, got %s (%s)", res.Decision, res.Reason)
+	}
+	if len(res.MatchedSecrets) != 1 || res.MatchedSecrets[0].Header != "Authorization" || res.MatchedSecrets[0].Placeholder != "Bearer PHANTOM_GH" {
+		t.Fatalf("unexpected matched secrets: %+v", res.MatchedSecrets)
+	}
+	rawJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawJSON), sentinelSecret) {
+		t.Fatal("EvaluationResult leaked raw realValue in JSON")
+	}
+
+	// Allowlisted host without secret -> ALLOW.
+	res = pf.Evaluate("docs.example.com", false)
+	if res.Decision != policy.DecisionAllow {
+		t.Fatalf("expected ALLOW, got %s", res.Decision)
+	}
+
+	// Non-allowlisted host -> HOST_DENY.
+	res = pf.Evaluate("evil.example.com", false)
+	if res.Decision != policy.DecisionHostDeny {
+		t.Fatalf("expected HOST_DENY, got %s", res.Decision)
+	}
+
+	// Tainted sandbox to allowlisted host not in taintAllowedHosts -> TAINT_BLOCK.
+	res = pf.Evaluate("api.github.com", true)
+	if res.Decision != policy.DecisionTaintBlock {
+		t.Fatalf("expected TAINT_BLOCK, got %s", res.Decision)
+	}
+
+	// Tainted sandbox to inferenceHost in taintAllowedHosts -> ALLOW.
+	res = pf.Evaluate("api.openai.com", true)
+	if res.Decision != policy.DecisionAllow {
+		t.Fatalf("expected ALLOW for taint-allowed inference host, got %s", res.Decision)
+	}
+}
