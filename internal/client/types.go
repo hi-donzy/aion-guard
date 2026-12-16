@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -74,6 +75,137 @@ type GateEventsResponse struct {
 	NextSeq      uint64      `json:"next_seq"`
 	Dropped      uint64      `json:"dropped"`
 	ProxyEnabled bool        `json:"proxy_enabled"`
+}
+
+// ConnectorSummary represents one redacted Gate connector reported by GET /v2/gate/connectors.
+type ConnectorSummary struct {
+	Name             string   `json:"name"`
+	Source           string   `json:"source"`
+	AllowedTargets   []string `json:"allowed_targets,omitempty"`
+	AllowedBranches  []string `json:"allowed_branches,omitempty"`
+	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
+	HasCredentials   bool     `json:"has_credentials"`
+	SMTPHost         string   `json:"smtp_host,omitempty"`
+	SMTPPort         int      `json:"smtp_port,omitempty"`
+	From             string   `json:"from,omitempty"`
+	DefaultUser      string   `json:"default_user,omitempty"`
+	AuthorName       string   `json:"author_name,omitempty"`
+	PublicRepo       bool     `json:"public_repo,omitempty"`
+	DefaultTaint     int      `json:"default_taint,omitempty"`
+}
+
+// ConnectorsResponse mirrors GET /v2/gate/connectors from boled.
+type ConnectorsResponse struct {
+	RepoDir    string             `json:"repo_dir"`
+	Connectors []ConnectorSummary `json:"connectors"`
+}
+
+// OutboxQuery filters GET /v2/gate/outbox requests.
+type OutboxQuery struct {
+	RepoDir string
+	BoxID   string
+	Status  string
+}
+
+// OutboxItem represents one staged or dispatched outbox action.
+type OutboxItem struct {
+	ID             string         `json:"id"`
+	Seq            uint64         `json:"seq"`
+	BoxID          string         `json:"box_id"`
+	Connector      string         `json:"connector"`
+	Operation      string         `json:"operation"`
+	Target         string         `json:"target"`
+	SlotKey        string         `json:"slot_key,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key"`
+	PayloadSHA256  string         `json:"payload_sha256"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+	Status         string         `json:"status"`
+	Receipt        string         `json:"receipt,omitempty"`
+	CreatedAt      string         `json:"created_at"`
+	TxID           string         `json:"tx_id,omitempty"`
+	Preview        string         `json:"preview,omitempty"`
+}
+
+// OutboxCounts summarizes outbox items by lifecycle status.
+type OutboxCounts struct {
+	Draft     int `json:"draft"`
+	Pending   int `json:"pending"`
+	Attempted int `json:"attempted"`
+	Unknown   int `json:"unknown"`
+	Acked     int `json:"acked"`
+	Cancelled int `json:"cancelled"`
+}
+
+// OutboxResponse mirrors GET /v2/gate/outbox from boled.
+type OutboxResponse struct {
+	RepoDir string       `json:"repo_dir"`
+	Items   []OutboxItem `json:"items"`
+	Counts  OutboxCounts `json:"counts"`
+}
+
+// ObserveRequest is the payload for POST /v2/gate/observe.
+type ObserveRequest struct {
+	RepoDir   string `json:"repo_dir"`
+	BoxID     string `json:"box_id"`
+	Connector string `json:"connector"`
+	Target    string `json:"target"`
+}
+
+// ObserveResponse mirrors POST /v2/gate/observe from boled.
+type ObserveResponse struct {
+	ProvenanceSHA256 string `json:"provenance_sha256"`
+	TaintWatermark   int    `json:"taint_watermark"`
+	Data             string `json:"data"`
+}
+
+// StageRequest is the payload for POST /v2/gate/stage.
+type StageRequest struct {
+	RepoDir   string          `json:"repo_dir"`
+	BoxID     string          `json:"box_id"`
+	Connector string          `json:"connector"`
+	Operation string          `json:"operation"`
+	Target    string          `json:"target"`
+	SlotKey   string          `json:"slot_key,omitempty"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// DraftResponse mirrors POST /v2/gate/stage from boled.
+type DraftResponse struct {
+	ID             string         `json:"id"`
+	Seq            uint64         `json:"seq"`
+	BoxID          string         `json:"box_id"`
+	Connector      string         `json:"connector"`
+	Operation      string         `json:"operation"`
+	Target         string         `json:"target"`
+	SlotKey        string         `json:"slot_key,omitempty"`
+	IdempotencyKey string         `json:"idempotency_key"`
+	PayloadSHA256  string         `json:"payload_sha256"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+	Status         string         `json:"status"`
+	Receipt        string         `json:"receipt,omitempty"`
+	CreatedAt      string         `json:"created_at"`
+}
+
+// CancelResponse mirrors POST /v2/gate/cancel from boled.
+type CancelResponse struct {
+	Status   string `json:"status"`
+	ActionID string `json:"action_id"`
+}
+
+// DispatchRequest is the payload for POST /v2/gate/dispatch.
+type DispatchRequest struct {
+	RepoDir  string `json:"repo_dir"`
+	TxID     string `json:"tx_id,omitempty"`
+	ActionID string `json:"action_id,omitempty"`
+}
+
+// CollapseResult mirrors POST /v2/gate/dispatch from boled.
+type CollapseResult struct {
+	TxID        string            `json:"tx_id"`
+	NewRevision int64             `json:"new_revision"`
+	NewBase     string            `json:"new_base"`
+	Receipts    map[string]string `json:"receipts,omitempty"`
+	Errors      map[string]string `json:"errors,omitempty"`
 }
 
 // APIError represents a non-2xx HTTP response from boled.

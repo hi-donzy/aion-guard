@@ -258,3 +258,84 @@ func (c *Client) GateEvents(ctx context.Context, query EventQuery) (*GateEventsR
 	}
 	return &out, nil
 }
+
+// Connectors queries GET /v2/gate/connectors with an optional repoDir filter.
+func (c *Client) Connectors(ctx context.Context, repoDir string) (*ConnectorsResponse, error) {
+	path := "/v2/gate/connectors"
+	if rd := strings.TrimSpace(repoDir); rd != "" {
+		q := url.Values{}
+		q.Set("repoDir", rd)
+		path += "?" + q.Encode()
+	}
+	var out ConnectorsResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Outbox queries GET /v2/gate/outbox with optional repoDir, box_id, and status filters.
+func (c *Client) Outbox(ctx context.Context, query OutboxQuery) (*OutboxResponse, error) {
+	q := url.Values{}
+	if rd := strings.TrimSpace(query.RepoDir); rd != "" {
+		q.Set("repoDir", rd)
+	}
+	if boxID := strings.TrimSpace(query.BoxID); boxID != "" {
+		q.Set("box_id", boxID)
+	}
+	if status := strings.TrimSpace(query.Status); status != "" {
+		q.Set("status", status)
+	}
+	path := "/v2/gate/outbox"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out OutboxResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Observe sends POST /v2/gate/observe to perform a provenance-tracked read through a Gate connector.
+func (c *Client) Observe(ctx context.Context, req ObserveRequest) (*ObserveResponse, error) {
+	var out ObserveResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/observe", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Stage sends POST /v2/gate/stage to stage a draft outbound action in boled's outbox.
+func (c *Client) Stage(ctx context.Context, req StageRequest) (*DraftResponse, error) {
+	var out DraftResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/stage", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Cancel sends POST /v2/gate/cancel to cancel a staged outbox action.
+func (c *Client) Cancel(ctx context.Context, repoDir, actionID string) (*CancelResponse, error) {
+	req := struct {
+		RepoDir  string `json:"repo_dir"`
+		ActionID string `json:"action_id"`
+	}{
+		RepoDir:  repoDir,
+		ActionID: actionID,
+	}
+	var out CancelResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/cancel", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Dispatch sends POST /v2/gate/dispatch to dispatch or retry staged outbox actions.
+func (c *Client) Dispatch(ctx context.Context, req DispatchRequest) (*CollapseResult, error) {
+	var out CollapseResult
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/dispatch", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

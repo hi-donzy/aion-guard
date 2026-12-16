@@ -199,3 +199,119 @@ func TestEvaluateSimulationAndSecretRedaction(t *testing.T) {
 		t.Fatalf("expected PHANTOM_INJECT for api.github.com:443, got %+v", res)
 	}
 }
+
+func TestConnectorValidation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "connectors.json")
+	raw := `{
+		"allowHosts": ["api.github.com"],
+		"inferenceHosts": ["api.anthropic.com"],
+		"secrets": [],
+		"connectors": {
+			"git": {
+				"allowed_remotes": ["github.com/org/repo"],
+				"allowed_branches": ["main"],
+				"token": "${TEST_GIT_CONN_TOKEN}",
+				"author_name": "Agent",
+				"author_email": "agent@example.com",
+				"default_taint": 1
+			},
+			"ssh": {
+				"identity_file": "env:TEST_SSH_KEY_PATH",
+				"default_user": "deploy",
+				"allowed_hosts": ["203.0.113.10"],
+				"read_only_prefixes": ["git status"],
+				"timeout_seconds": 30
+			},
+			"email": {
+				"smtp_host": "smtp.example.com",
+				"smtp_port": 587,
+				"username": "bot@example.com",
+				"password": "${TEST_SMTP_PASS}",
+				"from": "bot@example.com",
+				"use_tls": true,
+				"allowed_recipients": ["team@example.com"]
+			}
+		}
+	}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pf, err := policy.LoadPolicyFile(path)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile: %v", err)
+	}
+	if err := pf.Validate(false); err != nil {
+		t.Fatalf("Validate(false): %v", err)
+	}
+	if got := strings.Join(pf.ConnectorNames(), ","); got != "git,ssh,email" {
+		t.Fatalf("ConnectorNames() = %q, want git,ssh,email", got)
+	}
+
+	// checkEnv=true must fail when referenced connector env vars are missing.
+	if err := pf.Validate(true); err == nil {
+		t.Fatal("expected Validate(true) to fail when connector env vars are unset")
+	}
+	t.Setenv("TEST_GIT_CONN_TOKEN", "sentinel-git-token-never-print")
+	t.Setenv("TEST_SSH_KEY_PATH", "/tmp/id_ed25519")
+	t.Setenv("TEST_SMTP_PASS", "sentinel-smtp-pass-never-print")
+	if err := pf.Validate(true); err != nil {
+		t.Fatalf("Validate(true) with env set: %v", err)
+	}
+
+	// Invalid connector fields fail closed.
+	invalidCases := []struct {
+		name string
+		mut  func(*policy.PolicyFile)
+	}{
+		{
+			name: "git empty allowed_remotes",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Git.AllowedRemotes = nil },
+		},
+		{
+			name: "git negative default_taint",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Git.DefaultTaint = -1 },
+		},
+		{
+			name: "ssh empty allowed_hosts",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.SSH.AllowedHosts = []string{"  "} },
+		},
+		{
+			name: "ssh negative timeout",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.SSH.TimeoutSeconds = -5 },
+		},
+		{
+			name: "email empty smtp_host",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Email.SMTPHost = "" },
+		},
+		{
+			name: "email invalid smtp_port 0",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Email.SMTPPort = 0 },
+		},
+		{
+			name: "email invalid smtp_port 70000",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Email.SMTPPort = 70000 },
+		},
+		{
+			name: "email empty from",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Email.From = " " },
+		},
+		{
+			name: "email empty allowed_recipients",
+			mut:  func(p *policy.PolicyFile) { p.Connectors.Email.AllowedRecipients = nil },
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clone, err := policy.LoadPolicyFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mut(&clone)
+			if err := clone.Validate(false); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

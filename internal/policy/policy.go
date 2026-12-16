@@ -29,6 +29,66 @@ type PolicyFile struct {
 	TaintedPaths      []string           `json:"taintedPaths,omitempty"`
 	TaintAllowedHosts []string           `json:"taintAllowedHosts,omitempty"`
 	Secrets           []PolicySecretItem `json:"secrets"`
+	Connectors        *PolicyConnectors  `json:"connectors,omitempty"`
+}
+
+// PolicyConnectors defines optional declarative egress connectors matching boled's K2 schema.
+type PolicyConnectors struct {
+	Git   *PolicyGitConnector   `json:"git,omitempty"`
+	SSH   *PolicySSHConnector   `json:"ssh,omitempty"`
+	Email *PolicyEmailConnector `json:"email,omitempty"`
+}
+
+// PolicyGitConnector configures the Gate git connector.
+type PolicyGitConnector struct {
+	AllowedRemotes  []string `json:"allowed_remotes,omitempty"`
+	AllowedBranches []string `json:"allowed_branches,omitempty"`
+	Token           string   `json:"token,omitempty"`
+	SSHIdentityFile string   `json:"ssh_identity_file,omitempty"`
+	AuthorName      string   `json:"author_name,omitempty"`
+	AuthorEmail     string   `json:"author_email,omitempty"`
+	PublicRepo      bool     `json:"public_repo,omitempty"`
+	DefaultTaint    int      `json:"default_taint,omitempty"`
+}
+
+// PolicySSHConnector configures the Gate SSH connector.
+type PolicySSHConnector struct {
+	IdentityFile     string   `json:"identity_file,omitempty"`
+	DefaultUser      string   `json:"default_user,omitempty"`
+	AllowedHosts     []string `json:"allowed_hosts,omitempty"`
+	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
+	TimeoutSeconds   int      `json:"timeout_seconds,omitempty"`
+}
+
+// PolicyEmailConnector configures the Gate email/SMTP connector.
+type PolicyEmailConnector struct {
+	SMTPHost          string   `json:"smtp_host,omitempty"`
+	SMTPPort          int      `json:"smtp_port,omitempty"`
+	Username          string   `json:"username,omitempty"`
+	Password          string   `json:"password,omitempty"`
+	From              string   `json:"from,omitempty"`
+	UseTLS            bool     `json:"use_tls,omitempty"`
+	AllowedRecipients []string `json:"allowed_recipients,omitempty"`
+	MailboxDir        string   `json:"mailbox_dir,omitempty"`
+	SensitiveKeywords []string `json:"sensitive_keywords,omitempty"`
+}
+
+// ConnectorNames returns the names of configured connectors in deterministic order.
+func (p PolicyFile) ConnectorNames() []string {
+	if p.Connectors == nil {
+		return nil
+	}
+	var names []string
+	if p.Connectors.Git != nil {
+		names = append(names, "git")
+	}
+	if p.Connectors.SSH != nil {
+		names = append(names, "ssh")
+	}
+	if p.Connectors.Email != nil {
+		names = append(names, "email")
+	}
+	return names
 }
 
 // PolicySecretItem defines one phantom placeholder -> real secret mapping scoped to specific hosts.
@@ -97,7 +157,76 @@ func (p PolicyFile) Validate(checkEnv bool) error {
 			return fmt.Errorf("policy secret[%d] (%s): %w", i, header, err)
 		}
 	}
+	if err := p.validateConnectors(checkEnv); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (p PolicyFile) validateConnectors(checkEnv bool) error {
+	if p.Connectors == nil {
+		return nil
+	}
+	if g := p.Connectors.Git; g != nil {
+		if !hasNonEmptyEntry(g.AllowedRemotes) {
+			return fmt.Errorf("policy connectors.git: allowed_remotes must be non-empty")
+		}
+		if g.DefaultTaint < 0 {
+			return fmt.Errorf("policy connectors.git: default_taint must be >= 0")
+		}
+		if strings.TrimSpace(g.Token) != "" {
+			if err := validateSecretValue(g.Token, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.git.token: %w", err)
+			}
+		}
+		if strings.TrimSpace(g.SSHIdentityFile) != "" {
+			if err := validateSecretValue(g.SSHIdentityFile, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.git.ssh_identity_file: %w", err)
+			}
+		}
+	}
+	if s := p.Connectors.SSH; s != nil {
+		if len(normalizeHostSet(s.AllowedHosts)) == 0 {
+			return fmt.Errorf("policy connectors.ssh: allowed_hosts must be non-empty")
+		}
+		if s.TimeoutSeconds < 0 {
+			return fmt.Errorf("policy connectors.ssh: timeout_seconds must be >= 0")
+		}
+		if strings.TrimSpace(s.IdentityFile) != "" {
+			if err := validateSecretValue(s.IdentityFile, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.ssh.identity_file: %w", err)
+			}
+		}
+	}
+	if e := p.Connectors.Email; e != nil {
+		if strings.TrimSpace(e.SMTPHost) == "" {
+			return fmt.Errorf("policy connectors.email: smtp_host is required")
+		}
+		if e.SMTPPort < 1 || e.SMTPPort > 65535 {
+			return fmt.Errorf("policy connectors.email: smtp_port must be between 1 and 65535")
+		}
+		if strings.TrimSpace(e.From) == "" {
+			return fmt.Errorf("policy connectors.email: from is required")
+		}
+		if !hasNonEmptyEntry(e.AllowedRecipients) {
+			return fmt.Errorf("policy connectors.email: allowed_recipients must be non-empty")
+		}
+		if strings.TrimSpace(e.Password) != "" {
+			if err := validateSecretValue(e.Password, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.email.password: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func hasNonEmptyEntry(items []string) bool {
+	for _, item := range items {
+		if strings.TrimSpace(item) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateSecretValue(raw string, checkEnv bool) error {

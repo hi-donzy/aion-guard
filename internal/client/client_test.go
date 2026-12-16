@@ -388,3 +388,170 @@ func TestEndpointsAndGateEventsQuery(t *testing.T) {
 		t.Fatalf("expected truncated RawBody error, got len=%d", len(msg))
 	}
 }
+
+func TestGateConnectorAndOutboxEndpoints(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/connectors":
+			if got := r.URL.Query().Get("repoDir"); got != "/srv/repo" {
+				t.Fatalf("connectors repoDir = %q, want /srv/repo", got)
+			}
+			_ = json.NewEncoder(w).Encode(client.ConnectorsResponse{
+				RepoDir: "/srv/repo",
+				Connectors: []client.ConnectorSummary{
+					{
+						Name:           "git",
+						Source:         "policy",
+						AllowedTargets: []string{"github.com/org/repo"},
+						HasCredentials: true,
+						DefaultTaint:   1,
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/outbox":
+			q := r.URL.Query()
+			if q.Get("repoDir") != "/srv/repo" || q.Get("box_id") != "box-1" || q.Get("status") != "draft" {
+				t.Fatalf("unexpected outbox query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(client.OutboxResponse{
+				RepoDir: "/srv/repo",
+				Items: []client.OutboxItem{
+					{
+						ID:        "act-1",
+						Seq:       3,
+						BoxID:     "box-1",
+						Connector: "git",
+						Operation: "push",
+						Target:    "github.com/org/repo",
+						Status:    "draft",
+					},
+				},
+				Counts: client.OutboxCounts{Draft: 1},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			var req client.ObserveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.Connector != "ssh" || req.Target != "203.0.113.10" {
+				t.Fatalf("unexpected observe req: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(client.ObserveResponse{
+				ProvenanceSHA256: "abc123",
+				TaintWatermark:   2,
+				Data:             "status ok",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/stage":
+			var req client.StageRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.Connector != "email" || req.Operation != "send" {
+				t.Fatalf("unexpected stage req: %+v", req)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.DraftResponse{
+				ID:        "act-2",
+				Seq:       4,
+				BoxID:     req.BoxID,
+				Connector: req.Connector,
+				Operation: req.Operation,
+				Target:    req.Target,
+				Status:    "draft",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/cancel":
+			var req struct {
+				RepoDir  string `json:"repo_dir"`
+				ActionID string `json:"action_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.ActionID != "act-2" {
+				t.Fatalf("unexpected cancel action_id: %q", req.ActionID)
+			}
+			_ = json.NewEncoder(w).Encode(client.CancelResponse{
+				Status:   "cancelled",
+				ActionID: "act-2",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/dispatch":
+			var req client.DispatchRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			_ = json.NewEncoder(w).Encode(client.CollapseResult{
+				TxID:        req.TxID,
+				NewRevision: 9,
+				NewBase:     "base-9",
+				Receipts:    map[string]string{"act-1": "rcpt-1"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "test-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	conns, err := cli.Connectors(ctx, "/srv/repo")
+	if err != nil || len(conns.Connectors) != 1 || conns.Connectors[0].Name != "git" {
+		t.Fatalf("Connectors = %+v, err = %v", conns, err)
+	}
+
+	ob, err := cli.Outbox(ctx, client.OutboxQuery{RepoDir: "/srv/repo", BoxID: "box-1", Status: "draft"})
+	if err != nil || ob.Counts.Draft != 1 || len(ob.Items) != 1 || ob.Items[0].ID != "act-1" {
+		t.Fatalf("Outbox = %+v, err = %v", ob, err)
+	}
+
+	obs, err := cli.Observe(ctx, client.ObserveRequest{
+		RepoDir:   "/srv/repo",
+		BoxID:     "box-1",
+		Connector: "ssh",
+		Target:    "203.0.113.10",
+	})
+	if err != nil || obs.TaintWatermark != 2 || obs.Data != "status ok" {
+		t.Fatalf("Observe = %+v, err = %v", obs, err)
+	}
+
+	draft, err := cli.Stage(ctx, client.StageRequest{
+		RepoDir:   "/srv/repo",
+		BoxID:     "box-1",
+		Connector: "email",
+		Operation: "send",
+		Target:    "team@example.com",
+		Payload:   json.RawMessage(`{"subject":"hi"}`),
+	})
+	if err != nil || draft.ID != "act-2" || draft.Status != "draft" {
+		t.Fatalf("Stage = %+v, err = %v", draft, err)
+	}
+
+	can, err := cli.Cancel(ctx, "/srv/repo", "act-2")
+	if err != nil || can.Status != "cancelled" || can.ActionID != "act-2" {
+		t.Fatalf("Cancel = %+v, err = %v", can, err)
+	}
+
+	disp, err := cli.Dispatch(ctx, client.DispatchRequest{RepoDir: "/srv/repo", TxID: "tx-7"})
+	if err != nil || disp.NewRevision != 9 || disp.Receipts["act-1"] != "rcpt-1" {
+		t.Fatalf("Dispatch = %+v, err = %v", disp, err)
+	}
+}
