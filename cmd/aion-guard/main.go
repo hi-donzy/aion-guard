@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -607,7 +608,7 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		}
 		redactedInjected := make(map[string]string, len(injected))
 		for k, v := range injected {
-			if k == "BOLE_TOKEN" {
+			if strings.EqualFold(k, "BOLE_TOKEN") {
 				redactedInjected[k] = "[REDACTED]"
 				continue
 			}
@@ -625,8 +626,13 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		fmt.Fprintf(stdout, "Gate URL: %s\n", out.GateURL)
 		fmt.Fprintf(stdout, "Stripped (%d): %s\n", len(out.Stripped), strings.Join(out.Stripped, ", "))
 		fmt.Fprintf(stdout, "Injected (%d):\n", len(out.Injected))
-		for k, v := range out.Injected {
-			fmt.Fprintf(stdout, "  %s=%s\n", k, v)
+		keys := make([]string, 0, len(out.Injected))
+		for k := range out.Injected {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(stdout, "  %s=%s\n", k, out.Injected[k])
 		}
 		if len(out.Command) > 0 {
 			fmt.Fprintf(stdout, "Command: %s\n", strings.Join(out.Command, " "))

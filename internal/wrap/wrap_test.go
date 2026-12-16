@@ -30,6 +30,8 @@ func TestBuildEnvValidation(t *testing.T) {
 		"ftp://127.0.0.1:9443",
 		"https://",
 		"http://203.0.113.10:9443",
+		"https://user:pass@203.0.113.10:9443",
+		"http://user@127.0.0.1:9443",
 	}
 	for _, u := range invalidURLs {
 		if _, _, _, err := wrap.BuildEnv(nil, wrap.Options{GateURL: u}); err == nil {
@@ -58,6 +60,8 @@ func TestBuildEnvScrubbingAndPhantomInjection(t *testing.T) {
 		"GITHUB_TOKEN=ghp_real_secret",
 		"CUSTOM_API_KEY=real-custom-key",
 		"DB_PASSWORD=real-db-pass",
+		"NPM_TOKEN=real-npm-token",
+		"APP_SECRET=real-app-secret",
 		"BOLE_ADMIN_TOKEN=admin-secret-never-leak",
 		"BOLE_TOKEN=host-bole-token",
 		"KEEP_ME_API_KEY=should-stay",
@@ -99,7 +103,7 @@ func TestBuildEnvScrubbingAndPhantomInjection(t *testing.T) {
 	if envMap["KEEP_ME_API_KEY"] != "should-stay" {
 		t.Fatalf("expected KeepEnv var preserved, got %q", envMap["KEEP_ME_API_KEY"])
 	}
-	for _, forbidden := range []string{"GITHUB_TOKEN", "CUSTOM_API_KEY", "DB_PASSWORD", "BOLE_ADMIN_TOKEN"} {
+	for _, forbidden := range []string{"GITHUB_TOKEN", "CUSTOM_API_KEY", "DB_PASSWORD", "NPM_TOKEN", "APP_SECRET", "BOLE_ADMIN_TOKEN"} {
 		if _, exists := envMap[forbidden]; exists {
 			t.Fatalf("expected %s to be stripped", forbidden)
 		}

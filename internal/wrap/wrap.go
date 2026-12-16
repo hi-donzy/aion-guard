@@ -48,6 +48,8 @@ var stripSuffixes = []string{
 	"_ACCESS_TOKEN",
 	"_PRIVATE_KEY",
 	"_PASSWORD",
+	"_TOKEN",
+	"_SECRET",
 }
 
 var inferenceHostToEnvVar = map[string]string{
@@ -81,6 +83,9 @@ func ValidateGateURL(gateURL string) (string, error) {
 	}
 	if u.Host == "" || u.Hostname() == "" {
 		return "", errors.New("wrap: gate URL must include a host")
+	}
+	if u.User != nil {
+		return "", errors.New("wrap: gate URL must not contain userinfo credentials")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":

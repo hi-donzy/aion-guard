@@ -472,6 +472,35 @@ func TestCLIWrapDryRunAndExec(t *testing.T) {
 		t.Fatalf("unexpected injected map: %+v", dryOut.Injected)
 	}
 
+	// Human --dry-run output is sorted deterministically and redacts BOLE_TOKEN.
+	out.Reset()
+	err = run(context.Background(), []string{
+		"wrap",
+		"--gate-url", "https://203.0.113.55:9443",
+		"--agent-token-file", agentTokenFile,
+		"--dry-run",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --dry-run human err: %v", err)
+	}
+	if strings.Contains(out.String(), "agent-tok-from-file") {
+		t.Fatal("wrap --dry-run human output leaked raw agent token")
+	}
+	var injectedLines []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "  ") {
+			injectedLines = append(injectedLines, line)
+		}
+	}
+	if len(injectedLines) == 0 {
+		t.Fatalf("expected injected lines in human dry-run output:\n%s", out.String())
+	}
+	for i := 1; i < len(injectedLines); i++ {
+		if injectedLines[i-1] > injectedLines[i] {
+			t.Fatalf("injected lines not sorted: %v", injectedLines)
+		}
+	}
+
 	// Missing command without --dry-run fails closed.
 	out.Reset()
 	if err := run(context.Background(), []string{"wrap", "--gate-url", "http://127.0.0.1:9443"}, &out, &errBuf); err == nil {
