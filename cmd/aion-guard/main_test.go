@@ -11,11 +11,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -153,6 +155,10 @@ func TestCLIStatus(t *testing.T) {
 			})
 		case "/approvals":
 			_ = json.NewEncoder(w).Encode([]client.ApprovalRequest{})
+		case "/v2/gate/connectors":
+			_ = json.NewEncoder(w).Encode(client.ConnectorsResponse{
+				Connectors: []client.ConnectorSummary{{Name: "git", Source: "policy"}},
+			})
 		case "/v2/gate/events":
 			_ = json.NewEncoder(w).Encode(client.GateEventsResponse{
 				Events:       []client.GateEvent{},
@@ -183,7 +189,7 @@ func TestCLIStatus(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &summary); err != nil {
 		t.Fatalf("decode status json: %v", err)
 	}
-	if summary.Health.Status != "ok" || len(summary.Rings) != 1 || summary.GateEvents.NextSeq != 5 {
+	if summary.Health.Status != "ok" || len(summary.Rings) != 1 || summary.GateEvents.NextSeq != 5 || summary.ConnectorsStatus != "ok" || len(summary.Connectors.Connectors) != 1 {
 		t.Fatalf("unexpected status json: %+v", summary)
 	}
 
@@ -209,7 +215,7 @@ func TestCLIStatusAgentToken403Degradation(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "linux", Version: "0.2.0", Drivers: []string{"microvm"}})
 		case "/v2/rings":
 			_ = json.NewEncoder(w).Encode([]client.RingIdentity{})
-		case "/approvals", "/v2/gate/events":
+		case "/approvals", "/v2/gate/connectors", "/v2/gate/events":
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "admin token required"})
 		default:
@@ -222,7 +228,9 @@ func TestCLIStatusAgentToken403Degradation(t *testing.T) {
 	if err := run(context.Background(), args, &out, &errBuf); err != nil {
 		t.Fatalf("status with agent token should degrade gracefully, got err: %v", err)
 	}
-	if !strings.Contains(out.String(), "Approvals:     admin_required") || !strings.Contains(out.String(), "Gate Events:   admin_required") {
+	if !strings.Contains(out.String(), "Approvals:     admin_required") ||
+		!strings.Contains(out.String(), "Connectors:    admin_required") ||
+		!strings.Contains(out.String(), "Gate Events:   admin_required") {
 		t.Fatalf("expected admin_required in human status output:\n%s", out.String())
 	}
 
@@ -234,7 +242,7 @@ func TestCLIStatusAgentToken403Degradation(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &summary); err != nil {
 		t.Fatalf("decode status json: %v", err)
 	}
-	if summary.ApprovalsStatus != "admin_required" || summary.GateEventsStatus != "admin_required" {
+	if summary.ApprovalsStatus != "admin_required" || summary.ConnectorsStatus != "admin_required" || summary.GateEventsStatus != "admin_required" {
 		t.Fatalf("expected admin_required statuses in JSON, got %+v", summary)
 	}
 }
@@ -411,5 +419,205 @@ func TestCLIEventsOneShotAndFollow(t *testing.T) {
 	}, &out, &errBuf)
 	if err == nil || !strings.Contains(err.Error(), "--limit must be greater than 0") {
 		t.Fatalf("expected --limit 0 error, got %v", err)
+	}
+}
+
+func TestCLIWrapDryRunAndExec(t *testing.T) {
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/architecture" {
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{
+				GateURL: "https://203.0.113.55:9443",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+
+	dir := t.TempDir()
+	agentTokenFile := filepath.Join(dir, "agent-token")
+	if err := os.WriteFile(agentTokenFile, []byte("agent-tok-from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ANTHROPIC_API_KEY", "real-secret-must-be-scrubbed")
+	t.Setenv("CUSTOM_KEEP_API_KEY", "keep-value")
+
+	// Dry-run with gate_url auto-discovery from /v2/architecture and redacted BOLE_TOKEN.
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), []string{
+		"wrap",
+		"--remote", srvURL,
+		"--ca-cert", caPath,
+		"--token", "admin-token",
+		"--agent-token-file", agentTokenFile,
+		"--keep-env", "CUSTOM_KEEP_API_KEY",
+		"--placeholder", "OPENAI_API_KEY=PHANTOM_CUSTOM_OPENAI",
+		"--dry-run",
+		"--json",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --dry-run err: %v", err)
+	}
+	if strings.Contains(out.String(), "agent-tok-from-file") || strings.Contains(out.String(), "real-secret-must-be-scrubbed") {
+		t.Fatal("wrap --dry-run leaked secret or raw agent token")
+	}
+	var dryOut wrapDryRunOutput
+	if err := json.Unmarshal(out.Bytes(), &dryOut); err != nil {
+		t.Fatalf("decode wrap dry-run json: %v", err)
+	}
+	if dryOut.GateURL != "https://203.0.113.55:9443" {
+		t.Fatalf("unexpected discovered GateURL: %q", dryOut.GateURL)
+	}
+	if dryOut.Injected["BOLE_TOKEN"] != "[REDACTED]" || dryOut.Injected["OPENAI_API_KEY"] != "PHANTOM_CUSTOM_OPENAI" {
+		t.Fatalf("unexpected injected map: %+v", dryOut.Injected)
+	}
+
+	// Missing command without --dry-run fails closed.
+	out.Reset()
+	if err := run(context.Background(), []string{"wrap", "--gate-url", "http://127.0.0.1:9443"}, &out, &errBuf); err == nil {
+		t.Fatal("expected wrap without command to fail")
+	}
+
+	// Subprocess execution propagates exit code.
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	out.Reset()
+	err = run(context.Background(), []string{
+		"wrap", "--gate-url", "http://127.0.0.1:9443", "--", shPath, "-c", "printf ok; exit 5",
+	}, &out, &errBuf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 5 {
+		t.Fatalf("expected exitCodeError(5), got %v", err)
+	}
+	if out.String() != "ok" {
+		t.Fatalf("expected subprocess stdout ok, got %q", out.String())
+	}
+}
+
+func TestCLIObserveStageOutbox(t *testing.T) {
+	const token = "op-token"
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			_ = json.NewEncoder(w).Encode(client.ObserveResponse{
+				ProvenanceSHA256: "prov-123",
+				TaintWatermark:   1,
+				Data:             "observed-data",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/stage":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.DraftResponse{
+				ID:        "act-10",
+				Seq:       7,
+				Connector: "email",
+				Operation: "send",
+				Target:    "team@example.com",
+				Status:    "draft",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/outbox":
+			_ = json.NewEncoder(w).Encode(client.OutboxResponse{
+				RepoDir: "/srv/repo",
+				Items: []client.OutboxItem{
+					{ID: "act-10", Seq: 7, BoxID: "box-1", Connector: "email", Operation: "send", Target: "team@example.com", Status: "draft"},
+				},
+				Counts: client.OutboxCounts{Draft: 1},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/cancel":
+			_ = json.NewEncoder(w).Encode(client.CancelResponse{Status: "cancelled", ActionID: "act-10"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/dispatch":
+			var req client.DispatchRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ActionID == "act-err" {
+				_ = json.NewEncoder(w).Encode(client.CollapseResult{
+					TxID:   "tx-err",
+					Errors: map[string]string{"act-err": "smtp timeout"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.CollapseResult{
+				TxID:        req.TxID,
+				NewRevision: 3,
+				NewBase:     "base-3",
+				Receipts:    map[string]string{"act-10": "rcpt-10"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	base := []string{"--remote", srvURL, "--ca-cert", caPath, "--token", token}
+
+	// observe
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), append([]string{"observe", "--repo", "/srv/repo", "--box", "box-1", "--connector", "ssh", "--target", "203.0.113.10", "--json"}, base...), &out, &errBuf)
+	if err != nil {
+		t.Fatalf("observe err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"provenance_sha256": "prov-123"`) {
+		t.Fatalf("unexpected observe output: %s", out.String())
+	}
+
+	// stage with --payload-file
+	dir := t.TempDir()
+	payloadFile := filepath.Join(dir, "payload.json")
+	if err := os.WriteFile(payloadFile, []byte(`{"subject":"hello"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = run(context.Background(), append([]string{"stage", "--repo", "/srv/repo", "--box", "box-1", "--connector", "email", "--op", "send", "--target", "team@example.com", "--payload-file", payloadFile, "--json"}, base...), &out, &errBuf)
+	if err != nil {
+		t.Fatalf("stage err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"id": "act-10"`) {
+		t.Fatalf("unexpected stage output: %s", out.String())
+	}
+
+	// stage rejects invalid JSON and mutually exclusive payload flags
+	if err := run(context.Background(), append([]string{"stage", "--repo", "/srv/repo", "--box", "box-1", "--connector", "email", "--op", "send", "--target", "team@example.com", "--payload", "{bad"}, base...), &out, &errBuf); err == nil {
+		t.Fatal("expected invalid JSON payload to fail")
+	}
+	if err := run(context.Background(), append([]string{"stage", "--repo", "/srv/repo", "--box", "box-1", "--connector", "email", "--op", "send", "--target", "team@example.com", "--payload", "{}", "--payload-file", payloadFile}, base...), &out, &errBuf); err == nil {
+		t.Fatal("expected mutually exclusive payload flags to fail")
+	}
+
+	// outbox list
+	out.Reset()
+	err = run(context.Background(), append([]string{"outbox", "list", "--repo", "/srv/repo", "--box", "box-1", "--status", "draft", "--json"}, base...), &out, &errBuf)
+	if err != nil {
+		t.Fatalf("outbox list err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"draft": 1`) {
+		t.Fatalf("unexpected outbox list output: %s", out.String())
+	}
+
+	// outbox cancel
+	out.Reset()
+	err = run(context.Background(), append([]string{"outbox", "cancel", "--repo", "/srv/repo", "--action", "act-10", "--json"}, base...), &out, &errBuf)
+	if err != nil {
+		t.Fatalf("outbox cancel err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"status": "cancelled"`) {
+		t.Fatalf("unexpected outbox cancel output: %s", out.String())
+	}
+
+	// outbox retry success
+	out.Reset()
+	err = run(context.Background(), append([]string{"outbox", "retry", "--repo", "/srv/repo", "--tx", "tx-1", "--json"}, base...), &out, &errBuf)
+	if err != nil {
+		t.Fatalf("outbox retry err: %v", err)
+	}
+
+	// outbox retry with Errors returns non-zero exitCodeError
+	out.Reset()
+	err = run(context.Background(), append([]string{"outbox", "retry", "--repo", "/srv/repo", "--action", "act-err", "--json"}, base...), &out, &errBuf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("expected exitCodeError(1) when dispatch has errors, got %v", err)
 	}
 }

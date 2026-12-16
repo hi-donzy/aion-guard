@@ -16,9 +16,22 @@ import (
 
 	"github.com/hi-donzy/aion-guard/internal/client"
 	"github.com/hi-donzy/aion-guard/internal/policy"
+	"github.com/hi-donzy/aion-guard/internal/wrap"
 )
 
 const version = "0.1.0"
+
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e exitCodeError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
 
 type globalConfig struct {
 	remote    string
@@ -59,6 +72,13 @@ func main() {
 	defer stop()
 
 	if err := run(ctx, os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		var exitErr exitCodeError
+		if errors.As(err, &exitErr) {
+			if exitErr.err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", exitErr.err)
+			}
+			os.Exit(exitErr.code)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -81,7 +101,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rest := rootFS.Args()
 	if len(rest) == 0 {
 		printUsage(stderr)
-		return errors.New("subcommand is required (version, status, policy, events)")
+		return errors.New("subcommand is required (version, status, policy, events, wrap, observe, stage, outbox)")
 	}
 
 	switch rest[0] {
@@ -93,6 +113,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runPolicy(cfg, rest[1:], stdout, stderr)
 	case "events":
 		return runEvents(ctx, cfg, rest[1:], stdout, stderr)
+	case "wrap":
+		return runWrap(ctx, cfg, rest[1:], stdout, stderr)
+	case "observe":
+		return runObserve(ctx, cfg, rest[1:], stdout, stderr)
+	case "stage":
+		return runStage(ctx, cfg, rest[1:], stdout, stderr)
+	case "outbox":
+		return runOutbox(ctx, cfg, rest[1:], stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return nil
@@ -107,9 +135,13 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  version              Print aion-guard version")
-	fmt.Fprintln(w, "  status               Query boled health, architecture, rings, approvals, and gate events")
+	fmt.Fprintln(w, "  status               Query boled health, architecture, rings, approvals, connectors, and gate events")
 	fmt.Fprintln(w, "  policy check <path>  Validate a boled policy JSON file offline and optionally simulate a host")
 	fmt.Fprintln(w, "  events               Fetch or stream Gate proxy audit events")
+	fmt.Fprintln(w, "  wrap [flags] -- cmd  Run a subprocess with host credentials scrubbed and phantom keys injected")
+	fmt.Fprintln(w, "  observe              Perform a provenance-tracked connector read via POST /v2/gate/observe")
+	fmt.Fprintln(w, "  stage                Stage an outbound connector action via POST /v2/gate/stage")
+	fmt.Fprintln(w, "  outbox               Inspect, cancel, or retry staged outbox actions")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Global flags:")
 	fmt.Fprintln(w, "  --remote <url>       boled URL (BOLE_REMOTE)")
@@ -143,6 +175,8 @@ type statusSummary struct {
 	Rings            []client.RingIdentity        `json:"rings"`
 	ApprovalsStatus  string                       `json:"approvals_status"`
 	Approvals        []client.ApprovalRequest     `json:"approvals,omitempty"`
+	ConnectorsStatus string                       `json:"connectors_status"`
+	Connectors       *client.ConnectorsResponse   `json:"connectors,omitempty"`
 	GateEventsStatus string                       `json:"gate_events_status"`
 	GateEvents       *client.GateEventsResponse   `json:"gate_events,omitempty"`
 }
@@ -187,6 +221,7 @@ func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, std
 		Arch:             arch,
 		Rings:            rings,
 		ApprovalsStatus:  "ok",
+		ConnectorsStatus: "ok",
 		GateEventsStatus: "ok",
 	}
 
@@ -198,6 +233,16 @@ func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, std
 		summary.ApprovalsStatus = "admin_required"
 	} else {
 		summary.Approvals = approvals
+	}
+
+	connectors, err := cli.Connectors(ctx, "")
+	if err != nil {
+		if !isForbiddenErr(err) {
+			return fmt.Errorf("connectors: %w", err)
+		}
+		summary.ConnectorsStatus = "admin_required"
+	} else {
+		summary.Connectors = connectors
 	}
 
 	gateEvents, err := cli.GateEvents(ctx, client.EventQuery{Limit: 10})
@@ -227,6 +272,15 @@ func runStatus(ctx context.Context, cfg globalConfig, args []string, stdout, std
 	} else {
 		fmt.Fprintf(stdout, "Approvals:     %d pending\n", len(approvals))
 	}
+	if summary.ConnectorsStatus != "ok" {
+		fmt.Fprintf(stdout, "Connectors:    %s (HTTP 403)\n", summary.ConnectorsStatus)
+	} else {
+		names := make([]string, 0, len(connectors.Connectors))
+		for _, c := range connectors.Connectors {
+			names = append(names, c.Name)
+		}
+		fmt.Fprintf(stdout, "Connectors:    %d configured (%s)\n", len(connectors.Connectors), strings.Join(names, ","))
+	}
 	if summary.GateEventsStatus != "ok" {
 		fmt.Fprintf(stdout, "Gate Events:   %s (HTTP 403)\n", summary.GateEventsStatus)
 	} else {
@@ -245,6 +299,8 @@ type policyCheckOutput struct {
 	TaintedPaths      int                      `json:"tainted_paths"`
 	TaintAllowedHosts int                      `json:"taint_allowed_hosts"`
 	Secrets           int                      `json:"secrets"`
+	Connectors        int                      `json:"connectors"`
+	ConnectorNames    []string                 `json:"connector_names,omitempty"`
 	Simulation        *policy.EvaluationResult `json:"simulation,omitempty"`
 }
 
@@ -295,6 +351,7 @@ func runPolicy(cfg globalConfig, args []string, stdout, stderr io.Writer) error 
 		return err
 	}
 
+	connectorNames := pf.ConnectorNames()
 	out := policyCheckOutput{
 		Path:              filePath,
 		Valid:             true,
@@ -304,6 +361,8 @@ func runPolicy(cfg globalConfig, args []string, stdout, stderr io.Writer) error 
 		TaintedPaths:      len(pf.TaintedPaths),
 		TaintAllowedHosts: len(pf.TaintAllowedHosts),
 		Secrets:           len(pf.Secrets),
+		Connectors:        len(connectorNames),
+		ConnectorNames:    connectorNames,
 	}
 	if strings.TrimSpace(testHost) != "" {
 		sim := pf.Evaluate(testHost, tainted)
@@ -314,8 +373,11 @@ func runPolicy(cfg globalConfig, args []string, stdout, stderr io.Writer) error 
 		return writeJSON(stdout, out)
 	}
 
-	fmt.Fprintf(stdout, "Policy OK: %s (allowHosts=%d, inferenceHosts=%d, taintedPaths=%d, taintAllowedHosts=%d, secrets=%d)\n",
-		out.Path, out.AllowHosts, out.InferenceHosts, out.TaintedPaths, out.TaintAllowedHosts, out.Secrets)
+	fmt.Fprintf(stdout, "Policy OK: %s (allowHosts=%d, inferenceHosts=%d, taintedPaths=%d, taintAllowedHosts=%d, secrets=%d, connectors=%d)\n",
+		out.Path, out.AllowHosts, out.InferenceHosts, out.TaintedPaths, out.TaintAllowedHosts, out.Secrets, out.Connectors)
+	if len(out.ConnectorNames) > 0 {
+		fmt.Fprintf(stdout, "Connectors: %s\n", strings.Join(out.ConnectorNames, ", "))
+	}
 	if out.Simulation != nil {
 		fmt.Fprintf(stdout, "Simulation: host=%s tainted=%t decision=%s reason=%q\n",
 			out.Simulation.Host, out.Simulation.Tainted, out.Simulation.Decision, out.Simulation.Reason)
@@ -429,4 +491,408 @@ func writeJSON(w io.Writer, v any) error {
 
 func writeJSONLine(w io.Writer, v any) error {
 	return json.NewEncoder(w).Encode(v)
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+type wrapDryRunOutput struct {
+	GateURL  string            `json:"gate_url"`
+	Stripped []string          `json:"stripped"`
+	Injected map[string]string `json:"injected"`
+	Command  []string          `json:"command,omitempty"`
+}
+
+func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
+	gateURL := os.Getenv("BOLE_GATE_URL")
+	var policyPath string
+	var agentToken string
+	var agentTokenFile string
+	var keepEnv stringSliceFlag
+	var placeholderArgs stringSliceFlag
+	var dryRun bool
+
+	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&gateURL, "gate-url", gateURL, "boled Gate proxy URL (env: BOLE_GATE_URL)")
+	fs.StringVar(&policyPath, "policy", "", "optional boled policy JSON path for phantom placeholder derivation")
+	fs.StringVar(&agentToken, "agent-token", "", "optional AgentToken to inject as BOLE_TOKEN")
+	fs.StringVar(&agentTokenFile, "agent-token-file", "", "optional file containing AgentToken")
+	fs.Var(&keepEnv, "keep-env", "environment variable name to preserve from host (repeatable)")
+	fs.Var(&placeholderArgs, "placeholder", "explicit phantom override KEY=VALUE (repeatable)")
+	fs.BoolVar(&dryRun, "dry-run", false, "print scrubbed/injected environment summary without executing command")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	cmdArgs := fs.Args()
+	if !dryRun && len(cmdArgs) == 0 {
+		return errors.New("wrap: command is required after -- (unless --dry-run is set)")
+	}
+
+	if strings.TrimSpace(gateURL) == "" && strings.TrimSpace(cfg.remote) != "" {
+		cli, err := cfg.newClient()
+		if err != nil {
+			return fmt.Errorf("wrap: discover gate_url: %w", err)
+		}
+		arch, err := cli.Architecture(ctx)
+		if err != nil {
+			return fmt.Errorf("wrap: discover gate_url from /v2/architecture: %w", err)
+		}
+		gateURL = arch.GateURL
+	}
+
+	var pf *policy.PolicyFile
+	if p := strings.TrimSpace(policyPath); p != "" {
+		loaded, err := policy.LoadPolicyFile(p)
+		if err != nil {
+			return err
+		}
+		if err := loaded.Validate(false); err != nil {
+			return err
+		}
+		pf = &loaded
+	}
+
+	resolvedAgentToken := strings.TrimSpace(agentToken)
+	if resolvedAgentToken == "" && strings.TrimSpace(agentTokenFile) != "" {
+		b, err := os.ReadFile(strings.TrimSpace(agentTokenFile))
+		if err != nil {
+			return fmt.Errorf("wrap: read agent-token-file: %w", err)
+		}
+		resolvedAgentToken = strings.TrimSpace(string(b))
+		if resolvedAgentToken == "" {
+			return fmt.Errorf("wrap: agent-token-file %q is empty", agentTokenFile)
+		}
+	}
+
+	placeholders := make(map[string]string, len(placeholderArgs))
+	for _, item := range placeholderArgs {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("wrap: invalid --placeholder %q (expected KEY=VALUE)", item)
+		}
+		placeholders[strings.TrimSpace(k)] = v
+	}
+
+	opts := wrap.Options{
+		GateURL:      gateURL,
+		Remote:       cfg.remote,
+		AgentToken:   resolvedAgentToken,
+		Policy:       pf,
+		KeepEnv:      keepEnv,
+		Placeholders: placeholders,
+		Stdin:        os.Stdin,
+		Stdout:       stdout,
+		Stderr:       stderr,
+	}
+
+	if dryRun {
+		_, stripped, injected, err := wrap.BuildEnv(os.Environ(), opts)
+		if err != nil {
+			return err
+		}
+		redactedInjected := make(map[string]string, len(injected))
+		for k, v := range injected {
+			if k == "BOLE_TOKEN" {
+				redactedInjected[k] = "[REDACTED]"
+				continue
+			}
+			redactedInjected[k] = v
+		}
+		out := wrapDryRunOutput{
+			GateURL:  redactedInjected["BOLE_GATE"],
+			Stripped: stripped,
+			Injected: redactedInjected,
+			Command:  cmdArgs,
+		}
+		if cfg.jsonOut {
+			return writeJSON(stdout, out)
+		}
+		fmt.Fprintf(stdout, "Gate URL: %s\n", out.GateURL)
+		fmt.Fprintf(stdout, "Stripped (%d): %s\n", len(out.Stripped), strings.Join(out.Stripped, ", "))
+		fmt.Fprintf(stdout, "Injected (%d):\n", len(out.Injected))
+		for k, v := range out.Injected {
+			fmt.Fprintf(stdout, "  %s=%s\n", k, v)
+		}
+		if len(out.Command) > 0 {
+			fmt.Fprintf(stdout, "Command: %s\n", strings.Join(out.Command, " "))
+		}
+		return nil
+	}
+
+	code, err := wrap.Run(ctx, cmdArgs, opts)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return exitCodeError{code: code}
+	}
+	return nil
+}
+
+func runObserve(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
+	var repoDir, boxID, connector, target string
+
+	fs := flag.NewFlagSet("observe", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&repoDir, "repo", "", "repository directory")
+	fs.StringVar(&boxID, "box", "", "sandbox box ID")
+	fs.StringVar(&connector, "connector", "", "connector name (git, ssh, email)")
+	fs.StringVar(&target, "target", "", "connector target")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(boxID) == "" ||
+		strings.TrimSpace(connector) == "" || strings.TrimSpace(target) == "" {
+		return errors.New("observe: --repo, --box, --connector, and --target are all required")
+	}
+
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Observe(ctx, client.ObserveRequest{
+		RepoDir:   strings.TrimSpace(repoDir),
+		BoxID:     strings.TrimSpace(boxID),
+		Connector: strings.TrimSpace(connector),
+		Target:    strings.TrimSpace(target),
+	})
+	if err != nil {
+		return err
+	}
+	if cfg.jsonOut {
+		return writeJSON(stdout, resp)
+	}
+	fmt.Fprintf(stdout, "Provenance: %s\n", resp.ProvenanceSHA256)
+	fmt.Fprintf(stdout, "Taint:      %d\n", resp.TaintWatermark)
+	fmt.Fprintf(stdout, "%s\n", resp.Data)
+	return nil
+}
+
+func runStage(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
+	var repoDir, boxID, connector, op, target, slotKey, payloadRaw, payloadFile string
+
+	fs := flag.NewFlagSet("stage", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&repoDir, "repo", "", "repository directory")
+	fs.StringVar(&boxID, "box", "", "sandbox box ID")
+	fs.StringVar(&connector, "connector", "", "connector name")
+	fs.StringVar(&op, "op", "", "connector operation")
+	fs.StringVar(&target, "target", "", "connector target")
+	fs.StringVar(&slotKey, "slot", "", "optional idempotency slot key")
+	fs.StringVar(&payloadRaw, "payload", "", "inline JSON payload")
+	fs.StringVar(&payloadFile, "payload-file", "", "path to JSON payload file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(boxID) == "" ||
+		strings.TrimSpace(connector) == "" || strings.TrimSpace(op) == "" ||
+		strings.TrimSpace(target) == "" {
+		return errors.New("stage: --repo, --box, --connector, --op, and --target are required")
+	}
+
+	hasInline := strings.TrimSpace(payloadRaw) != ""
+	hasFile := strings.TrimSpace(payloadFile) != ""
+	if hasInline == hasFile {
+		return errors.New("stage: exactly one of --payload or --payload-file is required")
+	}
+
+	var payloadBytes []byte
+	if hasInline {
+		payloadBytes = []byte(strings.TrimSpace(payloadRaw))
+	} else {
+		b, err := os.ReadFile(strings.TrimSpace(payloadFile))
+		if err != nil {
+			return fmt.Errorf("stage: read payload-file: %w", err)
+		}
+		payloadBytes = b
+	}
+	if !json.Valid(payloadBytes) {
+		return errors.New("stage: payload must be valid JSON")
+	}
+
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Stage(ctx, client.StageRequest{
+		RepoDir:   strings.TrimSpace(repoDir),
+		BoxID:     strings.TrimSpace(boxID),
+		Connector: strings.TrimSpace(connector),
+		Operation: strings.TrimSpace(op),
+		Target:    strings.TrimSpace(target),
+		SlotKey:   strings.TrimSpace(slotKey),
+		Payload:   json.RawMessage(payloadBytes),
+	})
+	if err != nil {
+		return err
+	}
+	if cfg.jsonOut {
+		return writeJSON(stdout, resp)
+	}
+	fmt.Fprintf(stdout, "Staged: id=%s seq=%d status=%s connector=%s op=%s target=%s idempotency=%s\n",
+		resp.ID, resp.Seq, resp.Status, resp.Connector, resp.Operation, resp.Target, resp.IdempotencyKey)
+	return nil
+}
+
+func runOutbox(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: aion-guard outbox <list|cancel|retry> [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "list":
+		return runOutboxList(ctx, cfg, subArgs, stdout)
+	case "cancel":
+		return runOutboxCancel(ctx, cfg, subArgs, stdout)
+	case "retry":
+		return runOutboxRetry(ctx, cfg, subArgs, stdout)
+	default:
+		return fmt.Errorf("outbox: unknown subcommand %q (expected list, cancel, retry)", sub)
+	}
+}
+
+func runOutboxList(ctx context.Context, cfg globalConfig, args []string, stdout io.Writer) error {
+	var repoDir, boxID, status string
+	fs := flag.NewFlagSet("outbox list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&repoDir, "repo", "", "repository directory")
+	fs.StringVar(&boxID, "box", "", "filter by box ID")
+	fs.StringVar(&status, "status", "", "filter by status")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(repoDir) == "" {
+		return errors.New("outbox list: --repo is required")
+	}
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Outbox(ctx, client.OutboxQuery{
+		RepoDir: strings.TrimSpace(repoDir),
+		BoxID:   strings.TrimSpace(boxID),
+		Status:  strings.TrimSpace(status),
+	})
+	if err != nil {
+		return err
+	}
+	if cfg.jsonOut {
+		return writeJSON(stdout, resp)
+	}
+	fmt.Fprintf(stdout, "Outbox (%s): draft=%d pending=%d attempted=%d unknown=%d acked=%d cancelled=%d\n",
+		resp.RepoDir, resp.Counts.Draft, resp.Counts.Pending, resp.Counts.Attempted,
+		resp.Counts.Unknown, resp.Counts.Acked, resp.Counts.Cancelled)
+	for _, it := range resp.Items {
+		fmt.Fprintf(stdout, "  id=%s seq=%d box=%s connector=%s op=%s target=%s status=%s\n",
+			it.ID, it.Seq, it.BoxID, it.Connector, it.Operation, it.Target, it.Status)
+	}
+	return nil
+}
+
+func runOutboxCancel(ctx context.Context, cfg globalConfig, args []string, stdout io.Writer) error {
+	var repoDir, actionID string
+	fs := flag.NewFlagSet("outbox cancel", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&repoDir, "repo", "", "repository directory")
+	fs.StringVar(&actionID, "action", "", "action ID to cancel")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(actionID) == "" {
+		return errors.New("outbox cancel: --repo and --action are required")
+	}
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	resp, err := cli.Cancel(ctx, strings.TrimSpace(repoDir), strings.TrimSpace(actionID))
+	if err != nil {
+		return err
+	}
+	if cfg.jsonOut {
+		return writeJSON(stdout, resp)
+	}
+	fmt.Fprintf(stdout, "Cancelled: action=%s status=%s\n", resp.ActionID, resp.Status)
+	return nil
+}
+
+func runOutboxRetry(ctx context.Context, cfg globalConfig, args []string, stdout io.Writer) error {
+	var repoDir, txID, actionID string
+	fs := flag.NewFlagSet("outbox retry", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&repoDir, "repo", "", "repository directory")
+	fs.StringVar(&txID, "tx", "", "transaction ID to retry")
+	fs.StringVar(&actionID, "action", "", "action ID to retry")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(repoDir) == "" {
+		return errors.New("outbox retry: --repo is required")
+	}
+	if strings.TrimSpace(txID) == "" && strings.TrimSpace(actionID) == "" {
+		return errors.New("outbox retry: at least one of --tx or --action is required")
+	}
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	res, err := cli.Dispatch(ctx, client.DispatchRequest{
+		RepoDir:  strings.TrimSpace(repoDir),
+		TxID:     strings.TrimSpace(txID),
+		ActionID: strings.TrimSpace(actionID),
+	})
+	if err != nil {
+		return err
+	}
+	if cfg.jsonOut {
+		if err := writeJSON(stdout, res); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(stdout, "Dispatch: tx=%s new_revision=%d new_base=%s receipts=%d errors=%d\n",
+			res.TxID, res.NewRevision, res.NewBase, len(res.Receipts), len(res.Errors))
+	}
+	if len(res.Errors) > 0 {
+		return exitCodeError{code: 1, err: fmt.Errorf("outbox retry: %d dispatch error(s)", len(res.Errors))}
+	}
+	return nil
 }
