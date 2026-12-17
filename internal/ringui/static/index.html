@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aion-guard — Edge Ring Guard Console</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" id="conn-dot"></span>
+      <div>
+        <h1>aion-guard <span class="muted">Edge Ring Console</span></h1>
+        <div class="sub" id="conn-meta">Connecting to local BFF...</div>
+      </div>
+    </div>
+    <div class="controls">
+      <label class="repo-picker">
+        <span>RepoDir</span>
+        <input id="repo-dir-input" type="text" placeholder="/path/to/repo" spellcheck="false">
+      </label>
+      <div class="badge" id="ring-badge">Ring: checking...</div>
+      <button id="pair-ring-btn" class="btn btn-primary" type="button">Pair Edge Ring</button>
+      <label class="toggle-chip">
+        <input id="webauthn-toggle" type="checkbox">
+        <span>WebAuthn Gate</span>
+      </label>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden" role="status"></div>
+
+  <main class="grid">
+    <!-- Section 1: Real-Time Egress Holds -->
+    <section class="panel" id="section-approvals">
+      <div class="panel-head">
+        <h2>1. Real-Time Egress Holds <span class="pill" id="approvals-count">0</span></h2>
+        <button id="refresh-approvals-btn" class="btn btn-ghost" type="button">Refresh</button>
+      </div>
+      <div id="approvals-list" class="stack">
+        <div class="empty">Loading egress holds...</div>
+      </div>
+    </section>
+
+    <!-- Section 2: 5-Second Canonical Point-A Outbox & Ring Seal Reviewer -->
+    <section class="panel panel-wide" id="section-pointa">
+      <div class="panel-head">
+        <h2>2. Point-A Outbox &amp; Ring Seal Reviewer</h2>
+        <button id="refresh-pointa-btn" class="btn btn-ghost" type="button">Refresh</button>
+      </div>
+
+      <div class="subgrid">
+        <div>
+          <h3>Verified Candidates (Ring Seal) <span class="pill" id="pending-count">0</span></h3>
+          <div id="pending-list" class="stack">
+            <div class="empty">Loading pending candidates...</div>
+          </div>
+        </div>
+        <div>
+          <h3>Gate Outbox &amp; Proxy Staged <span class="pill" id="outbox-count">0</span></h3>
+          <div id="outbox-list" class="stack">
+            <div class="empty">Loading outbox...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Live Egress Telemetry Stream -->
+    <section class="panel panel-wide" id="section-events">
+      <div class="panel-head">
+        <h2>3. Live Egress Telemetry Stream <span class="pill" id="events-seq">seq 0</span></h2>
+        <div class="toolbar">
+          <input id="events-box-filter" type="text" placeholder="Filter box_id" spellcheck="false">
+          <button id="toggle-stream-btn" class="btn btn-ghost" type="button">Pause Stream</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Time</th>
+              <th>Box</th>
+              <th>Method</th>
+              <th>Host</th>
+              <th>Taint</th>
+              <th>Decision</th>
+              <th>Reason</th>
+            </tr>
+          </thead>
+          <tbody id="events-tbody">
+            <tr><td colspan="8" class="empty">Waiting for gate events...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
