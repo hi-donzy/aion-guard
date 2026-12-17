@@ -136,11 +136,106 @@ type OutboxCounts struct {
 	Cancelled int `json:"cancelled"`
 }
 
+// ProxyStagedItem represents a staged container or microvm proxy write in the outbox.
+type ProxyStagedItem struct {
+	ID            string    `json:"id"`
+	BoxID         string    `json:"box_id"`
+	SessionKey    string    `json:"session_key,omitempty"`
+	Driver        string    `json:"driver,omitempty"`
+	Method        string    `json:"method"`
+	TargetHost    string    `json:"target_host"`
+	TargetPath    string    `json:"target_path"`
+	PayloadSHA256 string    `json:"payload_sha256"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 // OutboxResponse mirrors GET /v2/gate/outbox from boled.
 type OutboxResponse struct {
-	RepoDir string       `json:"repo_dir"`
-	Items   []OutboxItem `json:"items"`
-	Counts  OutboxCounts `json:"counts"`
+	RepoDir     string            `json:"repo_dir"`
+	Items       []OutboxItem      `json:"items"`
+	ProxyStaged []ProxyStagedItem `json:"proxy_staged,omitempty"`
+	Counts      OutboxCounts      `json:"counts"`
+}
+
+// ApprovalDecisionResponse mirrors POST /approvals/{id}/approve or /deny from boled.
+type ApprovalDecisionResponse struct {
+	ID      string `json:"id"`
+	Allowed bool   `json:"allowed"`
+}
+
+// EnrollRingResponse mirrors POST /v2/rings from boled.
+type EnrollRingResponse struct {
+	Enrolled RingIdentity `json:"enrolled"`
+}
+
+// JudgeBrief holds the canonical operator-facing summary verified by boled's judge.
+type JudgeBrief struct {
+	PolicyVersion string   `json:"policy_version"`
+	Revision      int64    `json:"revision,omitempty"`
+	Base          string   `json:"base"`
+	FilesChanged  []string `json:"files_changed"`
+	DraftPreviews []string `json:"draft_previews"`
+	TaintLevel    int      `json:"taint_level"`
+	RuleID        string   `json:"rule_id"`
+	ResidualCount int      `json:"residual_count"`
+	DisplayDigest string   `json:"display_digest"`
+	SummaryDigest string   `json:"summary_digest"`
+}
+
+// JudgeProof is the signed verification proof for a candidate branch.
+type JudgeProof struct {
+	JudgeID        string     `json:"judge_id"`
+	Revision       int64      `json:"revision,omitempty"`
+	Base           string     `json:"base"`
+	DiffDigest     string     `json:"diff_digest"`
+	DraftDigest    string     `json:"draft_digest"`
+	ProposalDigest string     `json:"proposal_digest"`
+	Brief          JudgeBrief `json:"brief"`
+	ProbeOutput    string     `json:"probe_output"`
+	SignatureHex   string     `json:"signature_hex"`
+	VerifiedAt     time.Time  `json:"verified_at"`
+}
+
+// CandidateSummary describes one verified candidate awaiting Ring Seal collapse.
+type CandidateSummary struct {
+	BranchID     string     `json:"branch_id"`
+	GoalID       string     `json:"goal_id"`
+	ComposedFrom []string   `json:"composed_from,omitempty"`
+	Proof        JudgeProof `json:"proof"`
+	ReadSet      []string   `json:"read_set,omitempty"`
+	ReadSetKnown bool       `json:"read_set_known"`
+}
+
+// PendingResponse mirrors GET /v2/pending from boled.
+type PendingResponse struct {
+	Revision    int64              `json:"revision"`
+	Base        string             `json:"base"`
+	Candidates  []CandidateSummary `json:"candidates"`
+	Obligations []any              `json:"obligations"`
+}
+
+// RingSeal is the Edge Ring WebCrypto signature authorizing Point-A collapse.
+type RingSeal struct {
+	RingID         string `json:"ring_id"`
+	Revision       int64  `json:"revision"`
+	Base           string `json:"base"`
+	ProposalDigest string `json:"proposal_digest"`
+	ProofSigHex    string `json:"proof_sig_hex"`
+	PolicyVersion  string `json:"policy_version"`
+	DisplayDigest  string `json:"display_digest"`
+	SummaryDigest  string `json:"summary_digest"`
+	ApprovalID     string `json:"approval_id"`
+	ExpiresAt      int64  `json:"expires_at"`
+	SignatureHex   string `json:"signature_hex"`
+	SealedAt       int64  `json:"sealed_at"`
+}
+
+// CollapseRequest is the payload for POST /v2/collapse.
+type CollapseRequest struct {
+	RepoDir  string   `json:"repo_dir"`
+	TxID     string   `json:"tx_id,omitempty"`
+	BranchID string   `json:"branch_id"`
+	Seal     RingSeal `json:"seal"`
 }
 
 // ObserveRequest is the payload for POST /v2/gate/observe.

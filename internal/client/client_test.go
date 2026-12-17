@@ -555,3 +555,214 @@ func TestGateConnectorAndOutboxEndpoints(t *testing.T) {
 		t.Fatalf("Dispatch = %+v, err = %v", disp, err)
 	}
 }
+
+func TestDay3ClientMethodsAndErrors(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	dir := t.TempDir()
+	caPath := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/approvals/apr-42/approve":
+			_ = json.NewEncoder(w).Encode(client.ApprovalDecisionResponse{ID: "apr-42", Allowed: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/approvals/apr-42/deny":
+			_ = json.NewEncoder(w).Encode(client.ApprovalDecisionResponse{ID: "apr-42", Allowed: false})
+		case r.Method == http.MethodPost && r.URL.Path == "/approvals/missing/approve":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "approval not found"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/rings":
+			var req client.RingIdentity
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			_ = json.NewEncoder(w).Encode(client.EnrollRingResponse{Enrolled: req})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/pending":
+			if got := r.URL.Query().Get("repoDir"); got != "" && got != "/srv/repo" {
+				t.Fatalf("unexpected repoDir query: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(client.PendingResponse{
+				Revision: 12,
+				Base:     "base-12",
+				Candidates: []client.CandidateSummary{
+					{
+						BranchID:     "br-1",
+						GoalID:       "goal-1",
+						ComposedFrom: []string{"br-0"},
+						ReadSet:      []string{"README.md"},
+						ReadSetKnown: true,
+						Proof: client.JudgeProof{
+							JudgeID:        "judge-1",
+							Revision:       12,
+							Base:           "base-12",
+							DiffDigest:     "diff-hex",
+							DraftDigest:    "draft-hex",
+							ProposalDigest: "prop-hex",
+							ProbeOutput:    "ok",
+							SignatureHex:   "sig-hex",
+							VerifiedAt:     now,
+							Brief: client.JudgeBrief{
+								PolicyVersion: "v1",
+								Revision:      12,
+								Base:          "base-12",
+								FilesChanged:  []string{"README.md"},
+								DraftPreviews: []string{"git push origin main"},
+								TaintLevel:    1,
+								RuleID:        "rule-1",
+								ResidualCount: 0,
+								DisplayDigest: "disp-hex",
+								SummaryDigest: "sum-hex",
+							},
+						},
+					},
+				},
+				Obligations: []any{},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/collapse":
+			var req client.CollapseRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.BranchID != "br-1" || req.Seal.RingID != "ring-abc" {
+				t.Fatalf("unexpected collapse req: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(client.CollapseResult{
+				TxID:        "tx-99",
+				NewRevision: 13,
+				NewBase:     "base-13",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/outbox":
+			_ = json.NewEncoder(w).Encode(client.OutboxResponse{
+				RepoDir: "/srv/repo",
+				Counts:  client.OutboxCounts{Draft: 1},
+				ProxyStaged: []client.ProxyStagedItem{
+					{
+						ID:            "px-1",
+						BoxID:         "box-9",
+						SessionKey:    "sess-1",
+						Driver:        "container",
+						Method:        "POST",
+						TargetHost:    "api.example.com",
+						TargetPath:    "/v1/items",
+						PayloadSHA256: "deadbeef",
+						CreatedAt:     now,
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/events":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "admin token required"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// DecideApproval approve & deny.
+	dec, err := cli.DecideApproval(ctx, "apr-42", true)
+	if err != nil || dec.ID != "apr-42" || !dec.Allowed {
+		t.Fatalf("DecideApproval(approve) = %+v, err = %v", dec, err)
+	}
+	dec, err = cli.DecideApproval(ctx, "apr-42", false)
+	if err != nil || dec.ID != "apr-42" || dec.Allowed {
+		t.Fatalf("DecideApproval(deny) = %+v, err = %v", dec, err)
+	}
+
+	// Bad approval IDs rejected before network call.
+	for _, badID := range []string{"", "   ", "a/b", `a\b`, "a?b", "a#b", "../x", "a..b"} {
+		if _, err := cli.DecideApproval(ctx, badID, true); err == nil {
+			t.Fatalf("expected bad approval ID %q to fail", badID)
+		}
+	}
+
+	// 404 error mapping.
+	if _, err := cli.DecideApproval(ctx, "missing", true); err == nil {
+		t.Fatal("expected 404 error")
+	} else {
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || apiErr.Message != "approval not found" {
+			t.Fatalf("unexpected 404 error: %v", err)
+		}
+	}
+
+	// 403 error mapping.
+	if _, err := cli.GateEvents(ctx, client.EventQuery{}); err == nil {
+		t.Fatal("expected 403 error")
+	} else {
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("unexpected 403 error: %v", err)
+		}
+	}
+
+	// EnrollRing.
+	enrolled, err := cli.EnrollRing(ctx, client.RingIdentity{
+		RingID:       "ring-abc",
+		DeviceLabel:  "Workstation",
+		PublicKeyHex: "001122",
+	})
+	if err != nil || enrolled.Enrolled.RingID != "ring-abc" {
+		t.Fatalf("EnrollRing = %+v, err = %v", enrolled, err)
+	}
+
+	// Pending with and without repoDir.
+	pend, err := cli.Pending(ctx, "")
+	if err != nil || pend.Revision != 12 || len(pend.Candidates) != 1 || pend.Candidates[0].Proof.Brief.DisplayDigest != "disp-hex" {
+		t.Fatalf("Pending() = %+v, err = %v", pend, err)
+	}
+	pend, err = cli.Pending(ctx, "/srv/repo")
+	if err != nil || pend.Base != "base-12" {
+		t.Fatalf("Pending(repo) = %+v, err = %v", pend, err)
+	}
+
+	// Collapse.
+	col, err := cli.Collapse(ctx, client.CollapseRequest{
+		RepoDir:  "/srv/repo",
+		BranchID: "br-1",
+		Seal: client.RingSeal{
+			RingID:         "ring-abc",
+			Revision:       12,
+			Base:           "base-12",
+			ProposalDigest: "prop-hex",
+			ProofSigHex:    "sig-hex",
+			PolicyVersion:  "v1",
+			DisplayDigest:  "disp-hex",
+			SummaryDigest:  "sum-hex",
+			ApprovalID:     "apv-1",
+			ExpiresAt:      now.Add(time.Minute).Unix(),
+			SignatureHex:   "ring-sig-hex",
+			SealedAt:       now.Unix(),
+		},
+	})
+	if err != nil || col.TxID != "tx-99" || col.NewRevision != 13 {
+		t.Fatalf("Collapse = %+v, err = %v", col, err)
+	}
+
+	// proxy_staged decoding in Outbox.
+	ob, err := cli.Outbox(ctx, client.OutboxQuery{RepoDir: "/srv/repo"})
+	if err != nil || len(ob.ProxyStaged) != 1 {
+		t.Fatalf("Outbox proxy_staged = %+v, err = %v", ob, err)
+	}
+	ps := ob.ProxyStaged[0]
+	if ps.ID != "px-1" || ps.Driver != "container" || ps.Method != "POST" || ps.TargetHost != "api.example.com" || ps.PayloadSHA256 != "deadbeef" {
+		t.Fatalf("unexpected ProxyStagedItem: %+v", ps)
+	}
+}

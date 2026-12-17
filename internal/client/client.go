@@ -339,3 +339,54 @@ func (c *Client) Dispatch(ctx context.Context, req DispatchRequest) (*CollapseRe
 	}
 	return &out, nil
 }
+
+// DecideApproval sends POST /approvals/{id}/approve or /deny to resolve a pending approval hold.
+func (c *Client) DecideApproval(ctx context.Context, id string, allow bool) (*ApprovalDecisionResponse, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" || strings.ContainsAny(cleanID, `/\?#`) || strings.Contains(cleanID, "..") {
+		return nil, errors.New("client: invalid approval ID")
+	}
+	action := "deny"
+	if allow {
+		action = "approve"
+	}
+	path := "/approvals/" + url.PathEscape(cleanID) + "/" + action
+	var out ApprovalDecisionResponse
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// EnrollRing sends POST /v2/rings to register an Edge Ring public key identity.
+func (c *Client) EnrollRing(ctx context.Context, id RingIdentity) (*EnrollRingResponse, error) {
+	var out EnrollRingResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/rings", id, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Pending queries GET /v2/pending with an optional repoDir filter.
+func (c *Client) Pending(ctx context.Context, repoDir string) (*PendingResponse, error) {
+	path := "/v2/pending"
+	if rd := strings.TrimSpace(repoDir); rd != "" {
+		q := url.Values{}
+		q.Set("repoDir", rd)
+		path += "?" + q.Encode()
+	}
+	var out PendingResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Collapse sends POST /v2/collapse to commit a Ring-sealed candidate across Point-A.
+func (c *Client) Collapse(ctx context.Context, req CollapseRequest) (*CollapseResult, error) {
+	var out CollapseResult
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/collapse", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
