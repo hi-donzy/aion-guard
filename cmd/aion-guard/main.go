@@ -17,6 +17,7 @@ import (
 
 	"github.com/hi-donzy/aion-guard/internal/client"
 	"github.com/hi-donzy/aion-guard/internal/policy"
+	"github.com/hi-donzy/aion-guard/internal/ringui"
 	"github.com/hi-donzy/aion-guard/internal/wrap"
 )
 
@@ -102,7 +103,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rest := rootFS.Args()
 	if len(rest) == 0 {
 		printUsage(stderr)
-		return errors.New("subcommand is required (version, status, policy, events, wrap, observe, stage, outbox)")
+		return errors.New("subcommand is required (version, status, policy, events, wrap, observe, stage, outbox, approvals, ring)")
 	}
 
 	switch rest[0] {
@@ -122,6 +123,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runStage(ctx, cfg, rest[1:], stdout, stderr)
 	case "outbox":
 		return runOutbox(ctx, cfg, rest[1:], stdout, stderr)
+	case "approvals":
+		return runApprovals(ctx, cfg, rest[1:], stdout)
+	case "ring":
+		return runRing(ctx, cfg, rest[1:], stdout)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return nil
@@ -143,6 +148,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  observe              Perform a provenance-tracked connector read via POST /v2/gate/observe")
 	fmt.Fprintln(w, "  stage                Stage an outbound connector action via POST /v2/gate/stage")
 	fmt.Fprintln(w, "  outbox               Inspect, cancel, or retry staged outbox actions")
+	fmt.Fprintln(w, "  approvals            List, approve, or deny live egress approval holds")
+	fmt.Fprintln(w, "  ring                 Start local loopback Edge Ring Guard Console (127.0.0.1:49991)")
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Global flags:")
 	fmt.Fprintln(w, "  --remote <url>       boled URL (BOLE_REMOTE)")
@@ -823,6 +830,13 @@ func runOutboxList(ctx context.Context, cfg globalConfig, args []string, stdout 
 		fmt.Fprintf(stdout, "  id=%s seq=%d box=%s connector=%s op=%s target=%s status=%s\n",
 			it.ID, it.Seq, it.BoxID, it.Connector, it.Operation, it.Target, it.Status)
 	}
+	if len(resp.ProxyStaged) > 0 {
+		fmt.Fprintf(stdout, "Proxy Staged (%d):\n", len(resp.ProxyStaged))
+		for _, ps := range resp.ProxyStaged {
+			fmt.Fprintf(stdout, "  id=%s box=%s driver=%s method=%s target=%s%s sha256=%s\n",
+				ps.ID, ps.BoxID, ps.Driver, ps.Method, ps.TargetHost, ps.TargetPath, ps.PayloadSHA256)
+		}
+	}
 	return nil
 }
 
@@ -901,4 +915,120 @@ func runOutboxRetry(ctx context.Context, cfg globalConfig, args []string, stdout
 		return exitCodeError{code: 1, err: fmt.Errorf("outbox retry: %d dispatch error(s)", len(res.Errors))}
 	}
 	return nil
+}
+
+func runApprovals(ctx context.Context, cfg globalConfig, args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: aion-guard approvals <list|approve|deny> [id] [flags]")
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("approvals list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		bindGlobalFlags(fs, &cfg)
+		if err := fs.Parse(subArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		cli, err := cfg.newClient()
+		if err != nil {
+			return err
+		}
+		list, err := cli.Approvals(ctx)
+		if err != nil {
+			return err
+		}
+		if cfg.jsonOut {
+			return writeJSON(stdout, list)
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(stdout, "Approvals: none pending")
+			return nil
+		}
+		fmt.Fprintf(stdout, "Approvals (%d pending):\n", len(list))
+		for _, a := range list {
+			fmt.Fprintf(stdout, "  id=%s session=%s method=%s target=%s%s reason=%q\n",
+				a.ID, a.SessionID, a.Method, a.TargetHost, a.TargetPath, a.Reason)
+		}
+		return nil
+
+	case "approve", "deny":
+		allow := sub == "approve"
+		fs := flag.NewFlagSet("approvals "+sub, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		bindGlobalFlags(fs, &cfg)
+		if err := fs.Parse(subArgs); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return err
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return fmt.Errorf("approvals %s: approval <id> is required", sub)
+		}
+		id := rest[0]
+		if len(rest) > 1 {
+			if err := fs.Parse(rest[1:]); err != nil {
+				return err
+			}
+		}
+		cli, err := cfg.newClient()
+		if err != nil {
+			return err
+		}
+		resp, err := cli.DecideApproval(ctx, id, allow)
+		if err != nil {
+			return err
+		}
+		if cfg.jsonOut {
+			return writeJSON(stdout, resp)
+		}
+		verb := "Denied"
+		if resp.Allowed {
+			verb = "Approved"
+		}
+		fmt.Fprintf(stdout, "%s: id=%s allowed=%t\n", verb, resp.ID, resp.Allowed)
+		return nil
+
+	default:
+		return fmt.Errorf("approvals: unknown subcommand %q (expected list, approve, deny)", sub)
+	}
+}
+
+func runRing(ctx context.Context, cfg globalConfig, args []string, stdout io.Writer) error {
+	listenAddr := ringui.DefaultListenAddr
+	var repoDir string
+
+	fs := flag.NewFlagSet("ring", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	bindGlobalFlags(fs, &cfg)
+	fs.StringVar(&listenAddr, "listen", listenAddr, "loopback listen address (default 127.0.0.1:49991)")
+	fs.StringVar(&repoDir, "repo", "", "default repository directory for outbox/pending")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	if err := ringui.ValidateLoopbackListen(listenAddr); err != nil {
+		return err
+	}
+	cli, err := cfg.newClient()
+	if err != nil {
+		return err
+	}
+	srv, err := ringui.NewServer(cli, listenAddr, repoDir)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "aion-guard Edge Ring Guard Console listening on http://%s\n", srv.ListenAddr())
+	return srv.ListenAndServe(ctx)
 }

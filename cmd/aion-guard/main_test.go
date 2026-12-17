@@ -650,3 +650,117 @@ func TestCLIObserveStageOutbox(t *testing.T) {
 		t.Fatalf("expected exitCodeError(1) when dispatch has errors, got %v", err)
 	}
 }
+
+func TestCLIApprovalsRingAndProxyStagedOutbox(t *testing.T) {
+	const token = "cli-day3-token"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/approvals":
+			_ = json.NewEncoder(w).Encode([]client.ApprovalRequest{
+				{
+					ID:         "apr-9",
+					SessionID:  "box-3",
+					Method:     "POST",
+					TargetHost: "api.example.com",
+					TargetPath: "/v1/deploy",
+					Reason:     "host approval required",
+					CreatedAt:  now,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/approvals/apr-9/approve":
+			_ = json.NewEncoder(w).Encode(client.ApprovalDecisionResponse{ID: "apr-9", Allowed: true})
+		case r.Method == http.MethodPost && r.URL.Path == "/approvals/apr-9/deny":
+			_ = json.NewEncoder(w).Encode(client.ApprovalDecisionResponse{ID: "apr-9", Allowed: false})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/gate/outbox":
+			_ = json.NewEncoder(w).Encode(client.OutboxResponse{
+				RepoDir: "/srv/repo",
+				Counts:  client.OutboxCounts{Draft: 1},
+				Items: []client.OutboxItem{
+					{ID: "act-1", Seq: 1, BoxID: "box-3", Connector: "git", Operation: "push", Target: "origin", Status: "draft"},
+				},
+				ProxyStaged: []client.ProxyStagedItem{
+					{
+						ID:            "px-7",
+						BoxID:         "box-3",
+						Driver:        "microvm",
+						Method:        "POST",
+						TargetHost:    "hooks.example.com",
+						TargetPath:    "/notify",
+						PayloadSHA256: "cafebabe",
+						CreatedAt:     now,
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	base := []string{"--remote", srvURL, "--ca-cert", caPath, "--token", token}
+
+	// approvals list (human & json)
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), append([]string{"approvals", "list"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("approvals list err: %v", err)
+	}
+	if !strings.Contains(out.String(), "id=apr-9") || !strings.Contains(out.String(), "api.example.com/v1/deploy") {
+		t.Fatalf("unexpected approvals list output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run(context.Background(), append([]string{"approvals", "list", "--json"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("approvals list --json err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"id": "apr-9"`) {
+		t.Fatalf("unexpected approvals list json:\n%s", out.String())
+	}
+
+	// approvals approve & deny
+	out.Reset()
+	if err := run(context.Background(), append([]string{"approvals", "approve", "apr-9", "--json"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("approvals approve err: %v", err)
+	}
+	if !strings.Contains(out.String(), `"allowed": true`) {
+		t.Fatalf("unexpected approvals approve output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run(context.Background(), append([]string{"approvals", "deny", "apr-9"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("approvals deny err: %v", err)
+	}
+	if !strings.Contains(out.String(), "Denied: id=apr-9 allowed=false") {
+		t.Fatalf("unexpected approvals deny output:\n%s", out.String())
+	}
+
+	// outbox list human output includes proxy_staged
+	out.Reset()
+	if err := run(context.Background(), append([]string{"outbox", "list", "--repo", "/srv/repo"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("outbox list err: %v", err)
+	}
+	if !strings.Contains(out.String(), "Proxy Staged (1):") || !strings.Contains(out.String(), "id=px-7 box=box-3 driver=microvm method=POST target=hooks.example.com/notify sha256=cafebabe") {
+		t.Fatalf("expected proxy_staged in outbox list output:\n%s", out.String())
+	}
+
+	// ring rejects non-loopback --listen
+	out.Reset()
+	if err := run(context.Background(), append([]string{"ring", "--listen", "0.0.0.0:49991"}, base...), &out, &errBuf); err == nil {
+		t.Fatal("expected ring with non-loopback --listen to fail")
+	}
+
+	// ring starts on loopback and shuts down cleanly on ctx cancel
+	out.Reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := run(ctx, append([]string{"ring", "--listen", "127.0.0.1:0", "--repo", "/srv/repo"}, base...), &out, &errBuf); err != nil {
+		t.Fatalf("ring on loopback with cancelled ctx err: %v", err)
+	}
+	if !strings.Contains(out.String(), "aion-guard Edge Ring Guard Console listening on http://127.0.0.1:0") {
+		t.Fatalf("unexpected ring startup output: %q", out.String())
+	}
+}
