@@ -585,7 +585,7 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 				t.Fatalf("unexpected repoDir query: %q", got)
 			}
 			_ = json.NewEncoder(w).Encode(client.PendingResponse{
-				Revision: 12,
+				Revision: "r12",
 				Base:     "base-12",
 				Candidates: []client.CandidateSummary{
 					{
@@ -596,7 +596,7 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 						ReadSetKnown: true,
 						Proof: client.JudgeProof{
 							JudgeID:        "judge-1",
-							Revision:       12,
+							Revision:       "r12",
 							Base:           "base-12",
 							DiffDigest:     "diff-hex",
 							DraftDigest:    "draft-hex",
@@ -606,7 +606,7 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 							VerifiedAt:     now,
 							Brief: client.JudgeBrief{
 								PolicyVersion: "v1",
-								Revision:      12,
+								Revision:      "r12",
 								Base:          "base-12",
 								FilesChanged:  []string{"README.md"},
 								DraftPreviews: []string{"git push origin main"},
@@ -725,7 +725,7 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 
 	// Pending with and without repoDir.
 	pend, err := cli.Pending(ctx, "")
-	if err != nil || pend.Revision != 12 || len(pend.Candidates) != 1 || pend.Candidates[0].Proof.Brief.DisplayDigest != "disp-hex" {
+	if err != nil || pend.Revision != "r12" || pend.Candidates[0].Proof.Revision != "r12" || pend.Candidates[0].Proof.Brief.Revision != "r12" || len(pend.Candidates) != 1 || pend.Candidates[0].Proof.Brief.DisplayDigest != "disp-hex" {
 		t.Fatalf("Pending() = %+v, err = %v", pend, err)
 	}
 	pend, err = cli.Pending(ctx, "/srv/repo")
@@ -764,5 +764,44 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 	ps := ob.ProxyStaged[0]
 	if ps.ID != "px-1" || ps.Driver != "container" || ps.Method != "POST" || ps.TargetHost != "api.example.com" || ps.PayloadSHA256 != "deadbeef" {
 		t.Fatalf("unexpected ProxyStagedItem: %+v", ps)
+	}
+}
+
+func TestPendingDecodesStringRevisionR0(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v2/pending" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"revision":"r0","base":"base-0","candidates":[],"obligations":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pend, err := cli.Pending(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Pending() error = %v", err)
+	}
+	if pend.Revision != "r0" || pend.Base != "base-0" {
+		t.Fatalf("Pending() = %+v, want Revision=\"r0\" Base=\"base-0\"", pend)
 	}
 }

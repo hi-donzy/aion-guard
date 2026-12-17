@@ -219,7 +219,7 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(client.CollapseResult{TxID: "tx-1", NewRevision: 8, NewBase: "base-8"})
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/pending":
 			_ = json.NewEncoder(w).Encode(client.PendingResponse{
-				Revision: 7,
+				Revision: "r7",
 				Base:     "base-7",
 				Candidates: []client.CandidateSummary{
 					{BranchID: "br-1", GoalID: "g-1"},

@@ -171,7 +171,7 @@ type EnrollRingResponse struct {
 // JudgeBrief holds the canonical operator-facing summary verified by boled's judge.
 type JudgeBrief struct {
 	PolicyVersion string   `json:"policy_version"`
-	Revision      int64    `json:"revision,omitempty"`
+	Revision      string   `json:"revision,omitempty"`
 	Base          string   `json:"base"`
 	FilesChanged  []string `json:"files_changed"`
 	DraftPreviews []string `json:"draft_previews"`
@@ -185,7 +185,7 @@ type JudgeBrief struct {
 // JudgeProof is the signed verification proof for a candidate branch.
 type JudgeProof struct {
 	JudgeID        string     `json:"judge_id"`
-	Revision       int64      `json:"revision,omitempty"`
+	Revision       string     `json:"revision,omitempty"`
 	Base           string     `json:"base"`
 	DiffDigest     string     `json:"diff_digest"`
 	DraftDigest    string     `json:"draft_digest"`
@@ -208,7 +208,7 @@ type CandidateSummary struct {
 
 // PendingResponse mirrors GET /v2/pending from boled.
 type PendingResponse struct {
-	Revision    int64              `json:"revision"`
+	Revision    string             `json:"revision"`
 	Base        string             `json:"base"`
 	Candidates  []CandidateSummary `json:"candidates"`
 	Obligations []any              `json:"obligations"`
