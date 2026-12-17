@@ -290,6 +290,16 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 		t.Fatalf("unexpected deny: %s", rec.Body.String())
 	}
 
+	// Invalid approval ID returns 400 Bad Request.
+	reqBadID := httptest.NewRequest(http.MethodPost, "/api/approvals/a..b/approve", nil)
+	reqBadID.Host = "127.0.0.1:49991"
+	reqBadID.Header.Set("Origin", "http://127.0.0.1:49991")
+	recBadID := httptest.NewRecorder()
+	h.ServeHTTP(recBadID, reqBadID)
+	if recBadID.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid approval ID, got %d: %s", recBadID.Code, recBadID.Body.String())
+	}
+
 	// /api/outbox, cancel, dispatch
 	rec = doReq(http.MethodGet, "/api/outbox", nil)
 	if !strings.Contains(rec.Body.String(), `"repo_dir":"/srv/default-repo"`) || !strings.Contains(rec.Body.String(), `"px-1"`) {
@@ -303,7 +313,16 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"br-1"`) {
 		t.Fatalf("unexpected /api/pending: %s", rec.Body.String())
 	}
-	rec = doReq(http.MethodPost, "/api/collapse", client.CollapseRequest{BranchID: "br-1", Seal: client.RingSeal{RingID: "ring-1"}})
+	rec = doReq(http.MethodPost, "/api/collapse", client.CollapseRequest{
+		BranchID: "br-1",
+		Seal: client.RingSeal{
+			RingID:        "ring-1",
+			Revision:      "r7",
+			PolicyVersion: "policy-v3.1",
+			ExpiresAt:     now.Add(5 * time.Minute).Format(time.RFC3339),
+			SealedAt:      now.Format(time.RFC3339),
+		},
+	})
 	if !strings.Contains(rec.Body.String(), `"tx-2"`) {
 		t.Fatalf("unexpected /api/collapse: %s", rec.Body.String())
 	}

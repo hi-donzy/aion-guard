@@ -3,6 +3,7 @@ const DB_NAME = "aion_guard_ring_keystore_v1";
 const STORE_NAME = "keys";
 const KEY_RECORD_ID = "edge_ring_ed25519";
 const WEBAUTHN_CRED_STORAGE_KEY = "aion_guard_webauthn_cred_id_v1";
+const DEFAULT_POLICY_VERSION = "policy-v3.1";
 
 function toHex(buf) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -114,18 +115,20 @@ export async function getRingIdentity() {
 
 export function canonicalRenderedView(brief) {
   const b = brief || {};
+  const policyVer = b.policy_version || DEFAULT_POLICY_VERSION;
+  const rev = b.revision || "r0";
   const files = Array.isArray(b.files_changed) ? b.files_changed : [];
   const drafts = Array.isArray(b.draft_previews) ? b.draft_previews : [];
-  return [
-    `policy=${b.policy_version || ""}`,
-    `revision=${b.revision ?? 0}`,
-    `base=${b.base || ""}`,
-    `rule=${b.rule_id || ""}`,
-    `taint=${b.taint_level ?? 0}`,
-    `residuals=${b.residual_count ?? 0}`,
-    `files=${files.join(",")}`,
-    `drafts=${drafts.join("\n---\n")}`,
-  ].join("\n");
+  let out = `policy=${policyVer}\nrevision=${rev}\nbase=${b.base || ""}\ntaint=${b.taint_level ?? 0}\nrule=${b.rule_id || ""}\nresidual=${b.residual_count ?? 0}\n`;
+  out += `files=${files.length}\n`;
+  for (const f of files) {
+    out += `f:${f}\n`;
+  }
+  out += `outbox=${drafts.length}\n`;
+  for (const d of drafts) {
+    out += `d:${d}\n`;
+  }
+  return out;
 }
 
 export async function computeDisplayDigest(brief) {
@@ -149,13 +152,16 @@ export async function signRingSeal({
     public_key_hex: rec.public_key_hex,
   };
   const brief = (proof && proof.brief) || {};
-  const rev = proof.revision ?? brief.revision ?? 0;
-  const policyVer = brief.policy_version || "";
-  const displayDigest = brief.display_digest || (await computeDisplayDigest(brief));
+  const rev = proof.revision || brief.revision || "r0";
+  const policyVer = brief.policy_version || DEFAULT_POLICY_VERSION;
+  const displayDigest = await computeDisplayDigest({ ...brief, revision: rev });
   const summaryDigest = brief.summary_digest || "";
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresSec = nowSec + Math.max(30, Number(ttlSeconds) || 300);
-  const apv = approvalId || `apv-${nowSec}-${Math.random().toString(16).slice(2, 10)}`;
+  const rnd = crypto.getRandomValues(new Uint8Array(8));
+  const apv = approvalId || ("apv-" + toHex(rnd));
+  const expiresIso = new Date(expiresSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const sealedIso = new Date(nowSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
 
   const wireString = `aios-ring-seal-v3|${activeIdentity.ring_id}|${rev}|${proof.base}|${proof.proposal_digest}|${proof.signature_hex}|${policyVer}|${displayDigest}|${apv}|${expiresSec}`;
   const wireBytes = new TextEncoder().encode(wireString);
@@ -163,7 +169,7 @@ export async function signRingSeal({
 
   return {
     ring_id: activeIdentity.ring_id,
-    revision: rev,
+    revision: String(rev),
     base: proof.base,
     proposal_digest: proof.proposal_digest,
     proof_sig_hex: proof.signature_hex,
@@ -171,9 +177,9 @@ export async function signRingSeal({
     display_digest: displayDigest,
     summary_digest: summaryDigest,
     approval_id: apv,
-    expires_at: expiresSec,
+    expires_at: expiresIso,
     signature_hex: toHex(sigBuf),
-    sealed_at: nowSec,
+    sealed_at: sealedIso,
   };
 }
 

@@ -60,6 +60,33 @@ async function apiFetch(path, opts = {}) {
   return data;
 }
 
+const ALLOWED_OUTBOX_STATUSES = new Set([
+  "draft",
+  "pending",
+  "attempted",
+  "unknown",
+  "acked",
+  "cancelled",
+]);
+
+const ALLOWED_EVENT_DECISIONS = new Set([
+  "ALLOW",
+  "PHANTOM_INJECT",
+  "TAINT_BLOCK",
+  "HOST_DENY",
+  "APPROVAL_HOLD",
+]);
+
+function outboxStatusClass(status) {
+  const s = String(status || "").toLowerCase();
+  return ALLOWED_OUTBOX_STATUSES.has(s) ? `tag-${s}` : "tag-unknown";
+}
+
+function eventDecisionClass(decision) {
+  const d = String(decision || "");
+  return ALLOWED_EVENT_DECISIONS.has(d) ? `dec-${d}` : "";
+}
+
 function makeEl(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -276,7 +303,7 @@ async function refreshOutbox(repoParam) {
       const card = makeEl("div", "card");
       const head = makeEl("div", "card-head");
       head.appendChild(makeEl("span", "mono", `[${it.connector}] ${it.operation} -> ${it.target}`));
-      head.appendChild(makeEl("span", `status-tag tag-${status}`, status || "unknown"));
+      head.appendChild(makeEl("span", `status-tag ${outboxStatusClass(status)}`, status || "unknown"));
       card.appendChild(head);
 
       const meta = makeEl("div", "meta-row");
@@ -426,7 +453,7 @@ function renderEvents() {
     tr.appendChild(makeEl("td", "mono", ev.host));
     tr.appendChild(makeEl("td", "mono", ev.taint_level));
     const decTd = makeEl("td");
-    decTd.appendChild(makeEl("span", `status-tag dec-${ev.decision}`, ev.decision));
+    decTd.appendChild(makeEl("span", `status-tag ${eventDecisionClass(ev.decision)}`.trim(), ev.decision));
     tr.appendChild(decTd);
     tr.appendChild(makeEl("td", "", ev.reason));
     el.eventsTbody.appendChild(tr);

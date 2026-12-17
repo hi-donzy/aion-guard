@@ -217,7 +217,7 @@ type PendingResponse struct {
 // RingSeal is the Edge Ring WebCrypto signature authorizing Point-A collapse.
 type RingSeal struct {
 	RingID         string `json:"ring_id"`
-	Revision       int64  `json:"revision"`
+	Revision       string `json:"revision"`
 	Base           string `json:"base"`
 	ProposalDigest string `json:"proposal_digest"`
 	ProofSigHex    string `json:"proof_sig_hex"`
@@ -225,9 +225,9 @@ type RingSeal struct {
 	DisplayDigest  string `json:"display_digest"`
 	SummaryDigest  string `json:"summary_digest"`
 	ApprovalID     string `json:"approval_id"`
-	ExpiresAt      int64  `json:"expires_at"`
+	ExpiresAt      string `json:"expires_at"`
 	SignatureHex   string `json:"signature_hex"`
-	SealedAt       int64  `json:"sealed_at"`
+	SealedAt       string `json:"sealed_at"`
 }
 
 // CollapseRequest is the payload for POST /v2/collapse.

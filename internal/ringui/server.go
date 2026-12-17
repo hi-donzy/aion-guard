@@ -313,7 +313,11 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApprovalDecision(w http.ResponseWriter, r *http.Request, allow bool) {
-	id := r.PathValue("id")
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || strings.ContainsAny(id, `/\?#`) || strings.Contains(id, "..") {
+		writeErrorJSON(w, http.StatusBadRequest, "invalid approval ID")
+		return
+	}
 	resp, err := s.client.DecideApproval(r.Context(), id, allow)
 	if err != nil {
 		writeClientError(w, err)
@@ -431,7 +435,7 @@ func writeClientError(w http.ResponseWriter, err error) {
 		writeErrorJSON(w, apiErr.StatusCode, msg)
 		return
 	}
-	writeErrorJSON(w, http.StatusBadGateway, err.Error())
+	writeErrorJSON(w, http.StatusBadGateway, "upstream boled request failed")
 }
 
 func writeErrorJSON(w http.ResponseWriter, status int, msg string) {

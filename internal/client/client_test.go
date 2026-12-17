@@ -739,17 +739,17 @@ func TestDay3ClientMethodsAndErrors(t *testing.T) {
 		BranchID: "br-1",
 		Seal: client.RingSeal{
 			RingID:         "ring-abc",
-			Revision:       12,
+			Revision:       "r12",
 			Base:           "base-12",
 			ProposalDigest: "prop-hex",
 			ProofSigHex:    "sig-hex",
-			PolicyVersion:  "v1",
+			PolicyVersion:  "policy-v3.1",
 			DisplayDigest:  "disp-hex",
 			SummaryDigest:  "sum-hex",
 			ApprovalID:     "apv-1",
-			ExpiresAt:      now.Add(time.Minute).Unix(),
+			ExpiresAt:      now.Add(time.Minute).Format(time.RFC3339),
 			SignatureHex:   "ring-sig-hex",
-			SealedAt:       now.Unix(),
+			SealedAt:       now.Format(time.RFC3339),
 		},
 	})
 	if err != nil || col.TxID != "tx-99" || col.NewRevision != 13 {
