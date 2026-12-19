@@ -16,7 +16,7 @@
 - Plaintext `http://` URLs are rejected fail-closed for any non-loopback host.
 
 ### Zero-Key `wrap` Credential Scrubbing & Phantom Placeholders
-- `aion-guard wrap` removes sensitive host environment variables from the child process environment and replaces configured policy secrets with phantom placeholder strings.
+- `aion-guard wrap` scrubs known provider/auth/SSH keys and secret suffixes via a case-insensitive denylist (with opt-in `--keep-env` exceptions), injects proxy/base-URL overrides and phantom placeholder values, and optionally injects a split read/propose `BOLE_TOKEN` when `--agent-token` or `--agent-token-file` is provided (never injecting admin tokens or real third-party secret values).
 - Real credentials remain on the host / `boled` Gate side and are injected only when the request targets a host explicitly permitted by the secret rule's `allowedHosts`.
 - `--dry-run` redacts `BOLE_TOKEN` and never prints real secret values.
 
@@ -30,7 +30,7 @@
 - `unknown` items are **fail-closed**: automatic retry is disabled in both operator workflow and the Edge Ring UI, requiring explicit manual audit before any follow-up action.
 
 ### Loopback-Only Edge Ring UI (`127.0.0.1:49991`)
-- The local BFF refuses to bind to any non-loopback address (`127.0.0.1`, `::1`, or `localhost` only).
+- The local BFF accepts `localhost` and loopback IP addresses (`net.IP.IsLoopback()`, i.e., `127.0.0.0/8` and `::1`), rejecting all non-loopback and wildcard listen addresses.
 - **Security Headers**: Every response sets a strict `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. `/api/*` responses additionally set `Cache-Control: no-store`.
 - **DNS-Rebinding Protection**: Requests with a non-loopback `Host` header are rejected with HTTP `403`.
 - **Same-Origin Enforcement**: Mutating `/api/*` requests require a matching loopback same-origin `Origin` header; missing or mismatched origins are rejected with HTTP `403`.

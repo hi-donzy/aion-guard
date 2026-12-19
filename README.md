@@ -126,7 +126,7 @@ aion-guard policy check policy.json --test-host api.github.com --tainted
    aion-guard wrap --policy policy.json --dry-run -- agent-cli
    aion-guard wrap --policy policy.json --agent-token-file ./agent.token -- agent-cli
    ```
-   Host secrets are scrubbed from the child process environment; only phantom placeholders are exposed while the Gate proxy injects real values solely for allowlisted hosts.
+   `wrap` scrubs known provider, auth, and SSH keys and secret suffixes via a case-insensitive denylist (with opt-in `--keep-env` exceptions), injects proxy/base-URL overrides and phantom placeholders, and optionally injects a split read/propose `BOLE_TOKEN` when `--agent-token` or `--agent-token-file` is provided (never injecting admin tokens or real third-party secret values). The Gate proxy injects real values solely for allowlisted hosts.
 
 4. **Stage an outbound `git push` instead of giving the agent push keys**:
    ```sh
