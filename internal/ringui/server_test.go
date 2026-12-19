@@ -222,7 +222,16 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 				Revision: "r7",
 				Base:     "base-7",
 				Candidates: []client.CandidateSummary{
-					{BranchID: "br-1", GoalID: "g-1"},
+					{
+						BranchID: "br-1",
+						GoalID:   "g-1",
+						Proof: client.JudgeProof{
+							GoalID:          "g-1",
+							GoalDigest:      "0123456789abcdef0123456789abcdef",
+							RuleSuiteDigest: "fedcba9876543210fedcba9876543210",
+							EvidenceDigest:  "aaaaaaaaaaaaaaaa1111111111111111",
+						},
+					},
 				},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/collapse":
@@ -310,8 +319,17 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 
 	// /api/pending & /api/collapse
 	rec = doReq(http.MethodGet, "/api/pending", nil)
-	if !strings.Contains(rec.Body.String(), `"br-1"`) {
-		t.Fatalf("unexpected /api/pending: %s", rec.Body.String())
+	body := rec.Body.String()
+	for _, want := range []string{
+		`"br-1"`,
+		`"goal_id":"g-1"`,
+		`"goal_digest":"0123456789abcdef0123456789abcdef"`,
+		`"rule_suite_digest":"fedcba9876543210fedcba9876543210"`,
+		`"evidence_digest":"aaaaaaaaaaaaaaaa1111111111111111"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("unexpected /api/pending missing %s: %s", want, body)
+		}
 	}
 	rec = doReq(http.MethodPost, "/api/collapse", client.CollapseRequest{
 		BranchID: "br-1",

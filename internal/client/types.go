@@ -184,16 +184,20 @@ type JudgeBrief struct {
 
 // JudgeProof is the signed verification proof for a candidate branch.
 type JudgeProof struct {
-	JudgeID        string     `json:"judge_id"`
-	Revision       string     `json:"revision,omitempty"`
-	Base           string     `json:"base"`
-	DiffDigest     string     `json:"diff_digest"`
-	DraftDigest    string     `json:"draft_digest"`
-	ProposalDigest string     `json:"proposal_digest"`
-	Brief          JudgeBrief `json:"brief"`
-	ProbeOutput    string     `json:"probe_output"`
-	SignatureHex   string     `json:"signature_hex"`
-	VerifiedAt     time.Time  `json:"verified_at"`
+	JudgeID         string     `json:"judge_id"`
+	Revision        string     `json:"revision,omitempty"`
+	Base            string     `json:"base"`
+	GoalID          string     `json:"goal_id,omitempty"`
+	GoalDigest      string     `json:"goal_digest,omitempty"`
+	RuleSuiteDigest string     `json:"rule_suite_digest,omitempty"`
+	EvidenceDigest  string     `json:"evidence_digest,omitempty"`
+	DiffDigest      string     `json:"diff_digest"`
+	DraftDigest     string     `json:"draft_digest"`
+	ProposalDigest  string     `json:"proposal_digest"`
+	Brief           JudgeBrief `json:"brief"`
+	ProbeOutput     string     `json:"probe_output"`
+	SignatureHex    string     `json:"signature_hex"`
+	VerifiedAt      time.Time  `json:"verified_at"`
 }
 
 // CandidateSummary describes one verified candidate awaiting Ring Seal collapse.

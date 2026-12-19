@@ -805,3 +805,73 @@ func TestPendingDecodesStringRevisionR0(t *testing.T) {
 		t.Fatalf("Pending() = %+v, want Revision=\"r0\" Base=\"base-0\"", pend)
 	}
 }
+
+func TestPendingDecodesProofContractDigests(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v2/pending" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"revision": "r3",
+				"base": "base-3",
+				"candidates": [{
+					"branch_id": "br-digest",
+					"goal_id": "goal-42",
+					"read_set_known": true,
+					"proof": {
+						"judge_id": "judge-1",
+						"revision": "r3",
+						"base": "base-3",
+						"goal_id": "goal-42",
+						"goal_digest": "0123456789abcdef0123456789abcdef",
+						"rule_suite_digest": "fedcba9876543210fedcba9876543210",
+						"evidence_digest": "aaaaaaaaaaaaaaaa1111111111111111",
+						"diff_digest": "diff-hex",
+						"draft_digest": "draft-hex",
+						"proposal_digest": "prop-hex",
+						"probe_output": "ok",
+						"signature_hex": "sig-hex",
+						"brief": {"policy_version": "v1", "base": "base-3", "display_digest": "disp-hex"}
+					}
+				}],
+				"obligations": []
+			}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "tok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pend, err := cli.Pending(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Pending() error = %v", err)
+	}
+	if len(pend.Candidates) != 1 {
+		t.Fatalf("expected 1 candidate, got %d", len(pend.Candidates))
+	}
+	p := pend.Candidates[0].Proof
+	if p.GoalID != "goal-42" ||
+		p.GoalDigest != "0123456789abcdef0123456789abcdef" ||
+		p.RuleSuiteDigest != "fedcba9876543210fedcba9876543210" ||
+		p.EvidenceDigest != "aaaaaaaaaaaaaaaa1111111111111111" {
+		t.Fatalf("unexpected contract digests in proof: %+v", p)
+	}
+}

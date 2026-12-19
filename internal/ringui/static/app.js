@@ -94,6 +94,12 @@ function makeEl(tag, className, text) {
   return node;
 }
 
+function truncateDigest(hex) {
+  const s = String(hex || "").trim();
+  if (!s) return "";
+  return s.length > 16 ? `${s.slice(0, 16)}\u2026` : s;
+}
+
 function updateRingBadge() {
   if (!state.ringIdentity) {
     el.ringBadge.textContent = "Ring: unpaired (local key absent)";
@@ -231,6 +237,15 @@ async function refreshPending(repoParam) {
       const meta = makeEl("div", "meta-row");
       meta.appendChild(makeEl("span", "mono", `files: ${(brief.files_changed || []).join(", ") || "none"}`));
       meta.appendChild(makeEl("span", "mono", `display_digest: ${brief.display_digest || "-"}`));
+      if (proof.goal_id) {
+        meta.appendChild(makeEl("span", "mono", `proof.goal_id: ${proof.goal_id}`));
+      }
+      if (proof.goal_digest) {
+        meta.appendChild(makeEl("span", "mono", `goal_digest: ${truncateDigest(proof.goal_digest)}`));
+      }
+      if (proof.rule_suite_digest) {
+        meta.appendChild(makeEl("span", "mono", `rule_suite_digest: ${truncateDigest(proof.rule_suite_digest)}`));
+      }
       card.appendChild(meta);
 
       const previews = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
