@@ -32,7 +32,7 @@ type PolicyFile struct {
 	Connectors        *PolicyConnectors  `json:"connectors,omitempty"`
 }
 
-// PolicyConnectors defines optional declarative egress connectors matching boled's K2 schema.
+// PolicyConnectors defines optional declarative host-vault egress connectors.
 type PolicyConnectors struct {
 	Git   *PolicyGitConnector   `json:"git,omitempty"`
 	SSH   *PolicySSHConnector   `json:"ssh,omitempty"`
