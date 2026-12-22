@@ -315,3 +315,58 @@ func TestConnectorValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateEnvVarNameAndField(t *testing.T) {
+	validNames := []string{"GEMINI_API_KEY", "_PRIVATE", "a1", "OPENROUTER_API_KEY"}
+	for _, name := range validNames {
+		if !policy.ValidEnvVarName(name) {
+			t.Fatalf("expected %q to be a valid envVar name", name)
+		}
+	}
+	invalidNames := []string{"", " ", "1BAD", "BAD-NAME", "BAD NAME", "BAD=NAME", "BAD.NAME", "BAD\nNAME"}
+	for _, name := range invalidNames {
+		if policy.ValidEnvVarName(name) {
+			t.Fatalf("expected %q to be rejected as envVar name", name)
+		}
+	}
+
+	path := writePolicyTemp(t, `{
+		"allowHosts": ["generativelanguage.googleapis.com"],
+		"inferenceHosts": ["generativelanguage.googleapis.com"],
+		"secrets": [{
+			"header": "x-goog-api-key",
+			"placeholder": "PHANTOM_GEMINI",
+			"realValue": "${AION_TEST_API_KEY}",
+			"allowedHosts": ["generativelanguage.googleapis.com"],
+			"envVar": "GEMINI_API_KEY"
+		}]
+	}`)
+	pf, err := policy.LoadPolicyFile(path)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile with envVar: %v", err)
+	}
+	if len(pf.Secrets) != 1 || pf.Secrets[0].EnvVar != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected decoded envVar: %+v", pf.Secrets)
+	}
+	if err := pf.Validate(false); err != nil {
+		t.Fatalf("Validate(false) with valid envVar: %v", err)
+	}
+
+	for _, bad := range []string{"1BAD", "BAD NAME", "BAD=NAME", "BAD-NAME"} {
+		badPF := policy.PolicyFile{
+			AllowHosts: []string{"example.com"},
+			Secrets: []policy.PolicySecretItem{
+				{
+					Header:       "X-Key",
+					Placeholder:  "PHANTOM",
+					RealValue:    "value",
+					AllowedHosts: []string{"example.com"},
+					EnvVar:       bad,
+				},
+			},
+		}
+		if err := badPF.Validate(false); err == nil || !strings.Contains(err.Error(), "envVar") {
+			t.Fatalf("expected invalid envVar %q error, got %v", bad, err)
+		}
+	}
+}

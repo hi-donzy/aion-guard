@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	defaultPhantomAnthropic = "PHANTOM_ANTHROPIC_KEY"
-	defaultPhantomOpenAI    = "PHANTOM_OPENAI_KEY"
-	defaultPhantomDeepSeek  = "PHANTOM_DEEPSEEK_KEY"
+	defaultPhantomAnthropic  = "PHANTOM_ANTHROPIC_KEY"
+	defaultPhantomOpenAI     = "PHANTOM_OPENAI_KEY"
+	defaultPhantomDeepSeek   = "PHANTOM_DEEPSEEK_KEY"
+	defaultPhantomGemini     = "PHANTOM_GEMINI_KEY"
+	defaultPhantomOpenRouter = "PHANTOM_OPENROUTER_KEY"
 )
 
 var exactStripVars = map[string]bool{
@@ -52,10 +54,12 @@ var stripSuffixes = []string{
 	"_SECRET",
 }
 
-var inferenceHostToEnvVar = map[string]string{
-	"api.anthropic.com": "ANTHROPIC_API_KEY",
-	"api.openai.com":    "OPENAI_API_KEY",
-	"api.deepseek.com":  "DEEPSEEK_API_KEY",
+var inferenceHostToEnvVars = map[string][]string{
+	"api.anthropic.com":                 {"ANTHROPIC_API_KEY"},
+	"api.openai.com":                    {"OPENAI_API_KEY"},
+	"api.deepseek.com":                  {"DEEPSEEK_API_KEY"},
+	"generativelanguage.googleapis.com": {"GEMINI_API_KEY", "GOOGLE_API_KEY"},
+	"openrouter.ai":                     {"OPENROUTER_API_KEY"},
 }
 
 // Options configures zero-key environment scrubbing, phantom injection, and subprocess execution.
@@ -114,19 +118,25 @@ func BuildEnv(baseEnv []string, opts Options) (env []string, stripped []string, 
 	}
 
 	injected = map[string]string{
-		"HTTP_PROXY":         gateURL,
-		"HTTPS_PROXY":        gateURL,
-		"http_proxy":         gateURL,
-		"https_proxy":        gateURL,
-		"NO_PROXY":           "127.0.0.1,localhost,::1",
-		"no_proxy":           "127.0.0.1,localhost,::1",
-		"BOLE_GATE":          gateURL,
-		"ANTHROPIC_BASE_URL": gateURL,
-		"OPENAI_BASE_URL":    gateURL,
-		"DEEPSEEK_BASE_URL":  gateURL,
-		"ANTHROPIC_API_KEY":  defaultPhantomAnthropic,
-		"OPENAI_API_KEY":     defaultPhantomOpenAI,
-		"DEEPSEEK_API_KEY":   defaultPhantomDeepSeek,
+		"HTTP_PROXY":             gateURL,
+		"HTTPS_PROXY":            gateURL,
+		"http_proxy":             gateURL,
+		"https_proxy":            gateURL,
+		"NO_PROXY":               "127.0.0.1,localhost,::1",
+		"no_proxy":               "127.0.0.1,localhost,::1",
+		"BOLE_GATE":              gateURL,
+		"ANTHROPIC_BASE_URL":     gateURL,
+		"OPENAI_BASE_URL":        gateURL,
+		"DEEPSEEK_BASE_URL":      gateURL,
+		"GEMINI_BASE_URL":        gateURL,
+		"GOOGLE_GEMINI_BASE_URL": gateURL,
+		"OPENROUTER_BASE_URL":    gateURL,
+		"ANTHROPIC_API_KEY":      defaultPhantomAnthropic,
+		"OPENAI_API_KEY":         defaultPhantomOpenAI,
+		"DEEPSEEK_API_KEY":       defaultPhantomDeepSeek,
+		"GEMINI_API_KEY":         defaultPhantomGemini,
+		"GOOGLE_API_KEY":         defaultPhantomGemini,
+		"OPENROUTER_API_KEY":     defaultPhantomOpenRouter,
 	}
 
 	if opts.Policy != nil {
@@ -135,11 +145,25 @@ func BuildEnv(baseEnv []string, opts Options) (env []string, stripped []string, 
 			if placeholder == "" {
 				continue
 			}
+			hostMatched := false
 			for _, host := range s.AllowedHosts {
 				normHost := normalizeHost(host)
-				if envKey, ok := inferenceHostToEnvVar[normHost]; ok {
-					injected[envKey] = placeholder
+				if envKeys, ok := inferenceHostToEnvVars[normHost]; ok {
+					for _, envKey := range envKeys {
+						injected[envKey] = placeholder
+					}
+					hostMatched = true
 				}
+			}
+			envVar := strings.TrimSpace(s.EnvVar)
+			if envVar != "" {
+				if policy.ValidEnvVarName(envVar) {
+					injected[envVar] = placeholder
+				}
+				continue
+			}
+			if !hostMatched && strings.EqualFold(strings.TrimSpace(s.Header), "x-goog-api-key") {
+				injected["GEMINI_API_KEY"] = placeholder
 			}
 		}
 	}

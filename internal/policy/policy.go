@@ -92,11 +92,13 @@ func (p PolicyFile) ConnectorNames() []string {
 }
 
 // PolicySecretItem defines one phantom placeholder -> real secret mapping scoped to specific hosts.
+// EnvVar optionally names the sandbox environment variable that receives Placeholder.
 type PolicySecretItem struct {
 	Header       string   `json:"header"`
 	Placeholder  string   `json:"placeholder"`
 	RealValue    string   `json:"realValue"`
 	AllowedHosts []string `json:"allowedHosts"`
+	EnvVar       string   `json:"envVar,omitempty"`
 }
 
 // MatchedSecret identifies a secret rule matched for a host without ever exposing its realValue.
@@ -152,6 +154,9 @@ func (p PolicyFile) Validate(checkEnv bool) error {
 		}
 		if len(normalizeHostSet(s.AllowedHosts)) == 0 {
 			return fmt.Errorf("policy secret[%d] (%s): allowedHosts must be non-empty", i, header)
+		}
+		if s.EnvVar != "" && !ValidEnvVarName(s.EnvVar) {
+			return fmt.Errorf("policy secret[%d] (%s): invalid envVar %q (must match [A-Za-z_][A-Za-z0-9_]*)", i, header, s.EnvVar)
 		}
 		if err := validateSecretValue(s.RealValue, checkEnv); err != nil {
 			return fmt.Errorf("policy secret[%d] (%s): %w", i, header, err)
@@ -218,6 +223,25 @@ func (p PolicyFile) validateConnectors(checkEnv bool) error {
 		}
 	}
 	return nil
+}
+
+// ValidEnvVarName reports whether name is a valid POSIX-style environment variable identifier.
+func ValidEnvVarName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
 }
 
 func hasNonEmptyEntry(items []string) bool {

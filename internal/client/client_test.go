@@ -5,18 +5,22 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -873,5 +877,193 @@ func TestPendingDecodesProofContractDigests(t *testing.T) {
 		p.RuleSuiteDigest != "fedcba9876543210fedcba9876543210" ||
 		p.EvidenceDigest != "aaaaaaaaaaaaaaaa1111111111111111" {
 		t.Fatalf("unexpected contract digests in proof: %+v", p)
+	}
+}
+
+func TestDiffAndDiscardEndpoints(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer diff-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/diff":
+			q := r.URL.Query()
+			if q.Get("repoDir") != "/srv/repo" || q.Get("branch") != "br-7" || q.Get("maxBytes") != "65536" {
+				t.Fatalf("unexpected diff query: %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(client.DiffResponse{
+				BranchID:       "br-7",
+				Revision:       "r4",
+				Base:           "base-4",
+				DiffDigest:     "abc123",
+				ProposalDigest: "prop-123",
+				TotalFiles:     1,
+				TotalAdditions: 3,
+				TotalDeletions: 1,
+				Files: []client.FileDiffView{
+					{
+						Path:      "README.md",
+						Op:        "modify",
+						SHA256:    "sha-readme",
+						OldSize:   10,
+						NewSize:   20,
+						Additions: 3,
+						Deletions: 1,
+						Unified:   "@@ -1 +1 @@\n-old\n+new",
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/discard":
+			var req client.DiscardRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatal(err)
+			}
+			if req.RepoDir != "/srv/repo" || req.BranchID != "br-7" || req.Reason != "obsolete" {
+				t.Fatalf("unexpected discard request: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(client.DiscardResponse{Status: "discarded", BranchID: "br-7"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "diff-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	diff, err := cli.Diff(ctx, "/srv/repo", "br-7", 65536)
+	if err != nil {
+		t.Fatalf("Diff err = %v", err)
+	}
+	if diff.BranchID != "br-7" || diff.DiffDigest != "abc123" || len(diff.Files) != 1 || diff.Files[0].Path != "README.md" || diff.Files[0].Additions != 3 {
+		t.Fatalf("unexpected DiffResponse: %+v", diff)
+	}
+
+	// Validation errors fail before any network call.
+	if _, err := cli.Diff(ctx, "/srv/repo", "  ", 0); err == nil {
+		t.Fatal("expected empty branch to fail")
+	}
+	if _, err := cli.Diff(ctx, "/srv/repo", "br-7", -1); err == nil {
+		t.Fatal("expected negative maxBytes to fail")
+	}
+
+	disc, err := cli.Discard(ctx, client.DiscardRequest{
+		RepoDir:  "/srv/repo",
+		BranchID: "br-7",
+		Reason:   "obsolete",
+	})
+	if err != nil {
+		t.Fatalf("Discard err = %v", err)
+	}
+	if disc.Status != "discarded" || disc.BranchID != "br-7" {
+		t.Fatalf("unexpected DiscardResponse: %+v", disc)
+	}
+	if _, err := cli.Discard(ctx, client.DiscardRequest{RepoDir: "/srv/repo", BranchID: " "}); err == nil {
+		t.Fatal("expected empty branch_id to fail")
+	}
+}
+
+func diffDigestForTest(base string, files []client.FileDiffView) string {
+	type nf struct{ op, path, sha string }
+	norm := make([]nf, 0, len(files))
+	for _, f := range files {
+		norm = append(norm, nf{op: f.Op, path: strings.ReplaceAll(f.Path, "\\", "/"), sha: f.SHA256})
+	}
+	sort.Slice(norm, func(i, j int) bool { return norm[i].path < norm[j].path })
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s\n", base)
+	for _, f := range norm {
+		fmt.Fprintf(h, "%s:%s:%s\n", f.op, f.path, f.sha)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestVerifyDiffDigest(t *testing.T) {
+	// Fixed expected hex vector:
+	//   base=base-1
+	//   add:a/dir/c.txt:sha-a
+	//   modify:b.txt:sha-b
+	const expectedHex = "9dfecff291d5b697371cffc09b4973eaaeddcdb3175269ad9596c730ceba99e4"
+
+	valid := &client.DiffResponse{
+		Base:       "base-1",
+		DiffDigest: expectedHex,
+		Files: []client.FileDiffView{
+			{Path: "b.txt", Op: "modify", SHA256: "sha-b"},
+			{Path: `a\dir\c.txt`, Op: "add", SHA256: "sha-a"},
+		},
+	}
+	if err := client.VerifyDiffDigest(valid); err != nil {
+		t.Fatalf("VerifyDiffDigest(valid) = %v", err)
+	}
+
+	// Case-insensitive and whitespace-tolerant digest comparison.
+	upper := *valid
+	upper.DiffDigest = "  " + strings.ToUpper(expectedHex) + "\n"
+	if err := client.VerifyDiffDigest(&upper); err != nil {
+		t.Fatalf("VerifyDiffDigest(upper) = %v", err)
+	}
+
+	// Tampered content must mismatch.
+	tampered := *valid
+	tampered.Files = []client.FileDiffView{
+		{Path: "b.txt", Op: "modify", SHA256: "sha-b"},
+		{Path: `a\dir\c.txt`, Op: "add", SHA256: "sha-a-tampered"},
+	}
+	if err := client.VerifyDiffDigest(&tampered); err == nil || !strings.Contains(err.Error(), "verification failed") {
+		t.Fatalf("expected tamper mismatch, got %v", err)
+	}
+
+	// Nil response and empty digest fail closed.
+	if err := client.VerifyDiffDigest(nil); err == nil {
+		t.Fatal("expected nil response to fail")
+	}
+	if err := client.VerifyDiffDigest(&client.DiffResponse{Base: "base-1"}); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty digest error, got %v", err)
+	}
+
+	// Empty/whitespace path fails closed even with a matching digest.
+	emptyPathFiles := []client.FileDiffView{{Path: "   ", Op: "add", SHA256: "x"}}
+	emptyPath := &client.DiffResponse{
+		Base:       "base-1",
+		DiffDigest: diffDigestForTest("base-1", emptyPathFiles),
+		Files:      emptyPathFiles,
+	}
+	if err := client.VerifyDiffDigest(emptyPath); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("expected empty path error, got %v", err)
+	}
+
+	// Duplicate normalized paths fail closed even with a matching digest.
+	dupFiles := []client.FileDiffView{
+		{Path: "a/b.txt", Op: "modify", SHA256: "sha-1"},
+		{Path: `a\b.txt`, Op: "add", SHA256: "sha-2"},
+	}
+	dup := &client.DiffResponse{
+		Base:       "base-1",
+		DiffDigest: diffDigestForTest("base-1", dupFiles),
+		Files:      dupFiles,
+	}
+	if err := client.VerifyDiffDigest(dup); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate path error, got %v", err)
 	}
 }

@@ -307,6 +307,48 @@ type CollapseResult struct {
 	Errors      map[string]string `json:"errors,omitempty"`
 }
 
+// FileDiffView represents one file entry in GET /v2/diff from boled.
+type FileDiffView struct {
+	Path      string `json:"path"`
+	Op        string `json:"op"`
+	SHA256    string `json:"sha256"`
+	OldSize   int64  `json:"old_size"`
+	NewSize   int64  `json:"new_size"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Binary    bool   `json:"binary"`
+	Truncated bool   `json:"truncated"`
+	Note      string `json:"note,omitempty"`
+	Unified   string `json:"unified,omitempty"`
+}
+
+// DiffResponse mirrors GET /v2/diff from boled.
+type DiffResponse struct {
+	BranchID       string         `json:"branch_id"`
+	Revision       string         `json:"revision"`
+	Base           string         `json:"base"`
+	DiffDigest     string         `json:"diff_digest"`
+	ProposalDigest string         `json:"proposal_digest"`
+	TotalFiles     int            `json:"total_files"`
+	TotalAdditions int            `json:"total_additions"`
+	TotalDeletions int            `json:"total_deletions"`
+	Truncated      bool           `json:"truncated"`
+	Files          []FileDiffView `json:"files"`
+}
+
+// DiscardRequest is the payload for POST /v2/discard.
+type DiscardRequest struct {
+	RepoDir  string `json:"repo_dir"`
+	BranchID string `json:"branch_id"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// DiscardResponse mirrors POST /v2/discard from boled.
+type DiscardResponse struct {
+	Status   string `json:"status"`
+	BranchID string `json:"branch_id"`
+}
+
 // APIError represents a non-2xx HTTP response from boled.
 type APIError struct {
 	StatusCode int

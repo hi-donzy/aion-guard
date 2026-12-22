@@ -183,3 +183,126 @@ func TestRunSubprocessExitCodeAndScrubbing(t *testing.T) {
 	_ = filepath.Separator
 	_ = os.DevNull
 }
+
+func TestBuildEnvGeminiOpenRouterDefaults(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"GEMINI_API_KEY=real-gemini-secret",
+		"GOOGLE_API_KEY=real-google-secret",
+		"OPENROUTER_API_KEY=real-openrouter-secret",
+	}
+	env, _, injected, err := wrap.BuildEnv(baseEnv, wrap.Options{
+		GateURL: "http://127.0.0.1:9443",
+	})
+	if err != nil {
+		t.Fatalf("BuildEnv: %v", err)
+	}
+	envMap := envToMap(env)
+	if envMap["GEMINI_API_KEY"] != "PHANTOM_GEMINI_KEY" {
+		t.Fatalf("GEMINI_API_KEY = %q", envMap["GEMINI_API_KEY"])
+	}
+	if envMap["GOOGLE_API_KEY"] != "PHANTOM_GEMINI_KEY" {
+		t.Fatalf("GOOGLE_API_KEY = %q", envMap["GOOGLE_API_KEY"])
+	}
+	if envMap["OPENROUTER_API_KEY"] != "PHANTOM_OPENROUTER_KEY" {
+		t.Fatalf("OPENROUTER_API_KEY = %q", envMap["OPENROUTER_API_KEY"])
+	}
+	for _, key := range []string{"GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL", "OPENROUTER_BASE_URL"} {
+		if envMap[key] != "http://127.0.0.1:9443" {
+			t.Fatalf("%s = %q, want gate URL", key, envMap[key])
+		}
+	}
+	joined := strings.Join(env, "\n")
+	for _, secret := range []string{"real-gemini-secret", "real-google-secret", "real-openrouter-secret"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("real secret %q leaked into wrapped env", secret)
+		}
+	}
+	if injected["GEMINI_API_KEY"] != "PHANTOM_GEMINI_KEY" {
+		t.Fatalf("unexpected injected map: %+v", injected)
+	}
+}
+
+func TestBuildEnvPolicyHostMappingAndCustomEnvVar(t *testing.T) {
+	pf := &policy.PolicyFile{
+		Secrets: []policy.PolicySecretItem{
+			{
+				Header:       "x-goog-api-key",
+				Placeholder:  "PHANTOM_GEMINI_POLICY",
+				RealValue:    "${REAL_GEMINI}",
+				AllowedHosts: []string{"generativelanguage.googleapis.com"},
+			},
+			{
+				Header:       "Authorization",
+				Placeholder:  "Bearer PHANTOM_OR_POLICY",
+				RealValue:    "${REAL_OPENROUTER}",
+				AllowedHosts: []string{"openrouter.ai:443"},
+			},
+			{
+				Header:       "X-Custom-Key",
+				Placeholder:  "PHANTOM_CUSTOM_LLM",
+				RealValue:    "${REAL_CUSTOM}",
+				AllowedHosts: []string{"custom.example.com"},
+				EnvVar:       "CUSTOM_LLM_KEY",
+			},
+			{
+				Header:       "X-Invalid-Key",
+				Placeholder:  "PHANTOM_BAD_ENV",
+				RealValue:    "${REAL_BAD}",
+				AllowedHosts: []string{"bad.example.com"},
+				EnvVar:       "1BAD",
+			},
+		},
+	}
+
+	env, _, _, err := wrap.BuildEnv(nil, wrap.Options{
+		GateURL:      "https://203.0.113.20:9443",
+		Policy:       pf,
+		Placeholders: map[string]string{"GEMINI_API_KEY": "PHANTOM_GEMINI_OVERRIDE"},
+	})
+	if err != nil {
+		t.Fatalf("BuildEnv: %v", err)
+	}
+	envMap := envToMap(env)
+	if envMap["GEMINI_API_KEY"] != "PHANTOM_GEMINI_OVERRIDE" {
+		t.Fatalf("explicit placeholder should win for GEMINI_API_KEY, got %q", envMap["GEMINI_API_KEY"])
+	}
+	if envMap["GOOGLE_API_KEY"] != "PHANTOM_GEMINI_POLICY" {
+		t.Fatalf("GOOGLE_API_KEY = %q, want PHANTOM_GEMINI_POLICY", envMap["GOOGLE_API_KEY"])
+	}
+	if envMap["OPENROUTER_API_KEY"] != "Bearer PHANTOM_OR_POLICY" {
+		t.Fatalf("OPENROUTER_API_KEY = %q", envMap["OPENROUTER_API_KEY"])
+	}
+	if envMap["CUSTOM_LLM_KEY"] != "PHANTOM_CUSTOM_LLM" {
+		t.Fatalf("CUSTOM_LLM_KEY = %q", envMap["CUSTOM_LLM_KEY"])
+	}
+	if _, exists := envMap["1BAD"]; exists {
+		t.Fatal("invalid envVar name must not be injected")
+	}
+	if strings.Contains(strings.Join(env, "\n"), "PHANTOM_BAD_ENV") {
+		t.Fatal("placeholder from invalid envVar rule leaked into env")
+	}
+
+	// x-goog-api-key header fallback applies when no host matched and envVar is empty.
+	fallback := &policy.PolicyFile{
+		Secrets: []policy.PolicySecretItem{
+			{
+				Header:       "x-goog-api-key",
+				Placeholder:  "PHANTOM_GOOG_HEADER",
+				RealValue:    "${REAL_GOOG}",
+				AllowedHosts: []string{"proxy.internal.example"},
+			},
+		},
+	}
+	env, _, _, err = wrap.BuildEnv(nil, wrap.Options{
+		GateURL: "https://203.0.113.20:9443",
+		Policy:  fallback,
+	})
+	if err != nil {
+		t.Fatalf("BuildEnv fallback: %v", err)
+	}
+	envMap = envToMap(env)
+	if envMap["GEMINI_API_KEY"] != "PHANTOM_GOOG_HEADER" {
+		t.Fatalf("expected x-goog-api-key fallback to GEMINI_API_KEY, got %q", envMap["GEMINI_API_KEY"])
+	}
+}

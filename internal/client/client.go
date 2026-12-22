@@ -3,8 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -389,4 +392,87 @@ func (c *Client) Collapse(ctx context.Context, req CollapseRequest) (*CollapseRe
 		return nil, err
 	}
 	return &out, nil
+}
+
+// Diff queries GET /v2/diff for a candidate branch's bounded unified diff.
+func (c *Client) Diff(ctx context.Context, repoDir, branch string, maxBytes int) (*DiffResponse, error) {
+	cleanBranch := strings.TrimSpace(branch)
+	if cleanBranch == "" {
+		return nil, errors.New("client: diff branch is required")
+	}
+	if maxBytes < 0 {
+		return nil, errors.New("client: diff maxBytes must be >= 0")
+	}
+	q := url.Values{}
+	if rd := strings.TrimSpace(repoDir); rd != "" {
+		q.Set("repoDir", rd)
+	}
+	q.Set("branch", cleanBranch)
+	if maxBytes > 0 {
+		q.Set("maxBytes", strconv.Itoa(maxBytes))
+	}
+	var out DiffResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v2/diff?"+q.Encode(), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Discard sends POST /v2/discard to discard a pending candidate branch.
+func (c *Client) Discard(ctx context.Context, req DiscardRequest) (*DiscardResponse, error) {
+	req.RepoDir = strings.TrimSpace(req.RepoDir)
+	req.BranchID = strings.TrimSpace(req.BranchID)
+	req.Reason = strings.TrimSpace(req.Reason)
+	if req.BranchID == "" {
+		return nil, errors.New("client: discard branch_id is required")
+	}
+	var out DiscardResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/discard", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// VerifyDiffDigest recomputes boled's canonical diff digest over the returned file entries.
+// It fails closed on a nil response, an empty digest, an empty or duplicate normalized path,
+// or any mismatch against diff_digest.
+func VerifyDiffDigest(resp *DiffResponse) error {
+	if resp == nil {
+		return errors.New("diff_digest verification failed: nil diff response")
+	}
+	want := strings.ToLower(strings.TrimSpace(resp.DiffDigest))
+	if want == "" {
+		return errors.New("diff_digest verification failed: empty diff_digest")
+	}
+
+	type normalizedFile struct {
+		op     string
+		path   string
+		sha256 string
+	}
+	files := make([]normalizedFile, 0, len(resp.Files))
+	seen := make(map[string]bool, len(resp.Files))
+	for i, f := range resp.Files {
+		if strings.TrimSpace(f.Path) == "" {
+			return fmt.Errorf("diff_digest verification failed: file[%d] has empty path", i)
+		}
+		normPath := strings.ReplaceAll(f.Path, "\\", "/")
+		if seen[normPath] {
+			return fmt.Errorf("diff_digest verification failed: duplicate normalized file path %q", normPath)
+		}
+		seen[normPath] = true
+		files = append(files, normalizedFile{op: f.Op, path: normPath, sha256: f.SHA256})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s\n", resp.Base)
+	for _, f := range files {
+		fmt.Fprintf(h, "%s:%s:%s\n", f.op, f.path, f.sha256)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != want {
+		return fmt.Errorf("diff_digest verification failed: got %s, want %s", got, want)
+	}
+	return nil
 }
