@@ -158,6 +158,9 @@ func (p PolicyFile) Validate(checkEnv bool) error {
 		if s.EnvVar != "" && !ValidEnvVarName(s.EnvVar) {
 			return fmt.Errorf("policy secret[%d] (%s): invalid envVar %q (must match [A-Za-z_][A-Za-z0-9_]*)", i, header, s.EnvVar)
 		}
+		if s.EnvVar != "" && IsReservedEnvVar(s.EnvVar) {
+			return fmt.Errorf("policy secret[%d] (%s): envVar %q is reserved and cannot be overridden by policy", i, header, s.EnvVar)
+		}
 		if err := validateSecretValue(s.RealValue, checkEnv); err != nil {
 			return fmt.Errorf("policy secret[%d] (%s): %w", i, header, err)
 		}
@@ -223,6 +226,41 @@ func (p PolicyFile) validateConnectors(checkEnv bool) error {
 		}
 	}
 	return nil
+}
+
+var reservedEnvVars = map[string]bool{
+	"HTTP_PROXY":            true,
+	"HTTPS_PROXY":           true,
+	"NO_PROXY":              true,
+	"ALL_PROXY":             true,
+	"BOLE_GATE":             true,
+	"BOLE_GATE_URL":         true,
+	"BOLE_REMOTE":           true,
+	"BOLE_TOKEN":            true,
+	"BOLE_TOKEN_FILE":       true,
+	"BOLE_CA_CERT":          true,
+	"BOLE_ADMIN_TOKEN":      true,
+	"BOLE_AGENT_TOKEN":      true,
+	"PATH":                  true,
+	"LD_PRELOAD":            true,
+	"LD_LIBRARY_PATH":       true,
+	"DYLD_INSERT_LIBRARIES": true,
+	"HOME":                  true,
+	"USER":                  true,
+	"SHELL":                 true,
+}
+
+// IsReservedEnvVar reports whether name is a reserved proxy, Gate control, or
+// process environment variable that a policy secret envVar must never target.
+func IsReservedEnvVar(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return false
+	}
+	if reservedEnvVars[upper] {
+		return true
+	}
+	return strings.HasSuffix(upper, "_BASE_URL")
 }
 
 // ValidEnvVarName reports whether name is a valid POSIX-style environment variable identifier.

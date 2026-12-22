@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -59,6 +60,39 @@ func defaultDoctorDeps() doctorDeps {
 	}
 }
 
+// redactURL strips userinfo credentials, query strings, and fragments from raw.
+// Unparseable or host-less inputs return a fixed placeholder without echoing raw.
+func redactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "(redacted/invalid URL)"
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "(redacted/invalid URL)"
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+var doctorURLPattern = regexp.MustCompile(`https?://[^\s"<>]+`)
+
+// sanitizeDoctorText replaces raw URL arguments and any embedded http(s) URLs
+// with their redacted forms so credentials and query tokens never reach output.
+func sanitizeDoctorText(text string, rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		text = strings.ReplaceAll(text, trimmed, redactURL(trimmed))
+	}
+	return doctorURLPattern.ReplaceAllStringFunc(text, func(match string) string {
+		trimmed := strings.TrimRight(match, "),.;]")
+		suffix := match[len(trimmed):]
+		return redactURL(trimmed) + suffix
+	})
+}
+
 func isUnauthorizedErr(err error) bool {
 	var apiErr *client.APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized
@@ -95,11 +129,11 @@ func runDoctorWithDeps(ctx context.Context, cfg globalConfig, args []string, std
 	cli, err := cfg.newClient()
 	if err != nil {
 		report := doctorReport{
-			Remote:   strings.TrimSpace(cfg.remote),
+			Remote:   redactURL(cfg.remote),
 			OK:       false,
 			Failures: 1,
 			Checks: []doctorCheck{
-				{Name: "tls_health", Status: doctorStatusFail, Detail: err.Error()},
+				{Name: "tls_health", Status: doctorStatusFail, Detail: sanitizeDoctorText(err.Error(), cfg.remote)},
 			},
 		}
 		writeDoctorReport(stdout, cfg.jsonOut, report)
@@ -112,6 +146,9 @@ func runDoctorWithDeps(ctx context.Context, cfg globalConfig, args []string, std
 		gateURL:    strings.TrimSpace(gateURL),
 	}
 	checks := collectDoctorChecks(ctx, cli, opts, deps)
+	for i := range checks {
+		checks[i].Detail = sanitizeDoctorText(checks[i].Detail, cfg.remote, opts.gateURL)
+	}
 
 	failures := 0
 	for _, c := range checks {
@@ -120,7 +157,7 @@ func runDoctorWithDeps(ctx context.Context, cfg globalConfig, args []string, std
 		}
 	}
 	report := doctorReport{
-		Remote:   cli.BaseURL(),
+		Remote:   redactURL(cli.BaseURL()),
 		OK:       failures == 0,
 		Failures: failures,
 		Checks:   checks,
@@ -263,7 +300,7 @@ func collectDoctorChecks(ctx context.Context, cli *client.Client, opts doctorOpt
 			checks = append(checks, doctorCheck{
 				Name:   "gate_proxy",
 				Status: doctorStatusFail,
-				Detail: fmt.Sprintf("invalid gate URL: %v", err),
+				Detail: fmt.Sprintf("invalid gate URL: %s", sanitizeDoctorText(err.Error(), gateURL)),
 			})
 		} else {
 			checks = append(checks, dialGateProxy(normalized, deps.dial))
@@ -336,7 +373,7 @@ func dialGateProxy(normalizedURL string, dial func(network, address string, time
 	return doctorCheck{
 		Name:   "gate_proxy",
 		Status: doctorStatusPass,
-		Detail: fmt.Sprintf("gate proxy reachable at %s (%s)", addr, normalizedURL),
+		Detail: fmt.Sprintf("gate proxy reachable at %s (%s)", addr, redactURL(normalizedURL)),
 	}
 }
 

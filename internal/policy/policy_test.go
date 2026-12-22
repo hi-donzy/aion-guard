@@ -370,3 +370,31 @@ func TestValidateEnvVarNameAndField(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRejectsReservedEnvVar(t *testing.T) {
+	for _, reserved := range []string{
+		"HTTPS_PROXY",
+		"https_proxy",
+		"NO_PROXY",
+		"BOLE_GATE",
+		"BOLE_TOKEN",
+		"OPENAI_BASE_URL",
+		"openai_base_url",
+	} {
+		pf := policy.PolicyFile{
+			AllowHosts: []string{"example.com"},
+			Secrets: []policy.PolicySecretItem{
+				{
+					Header:       "X-Key",
+					Placeholder:  "PHANTOM",
+					RealValue:    "value",
+					AllowedHosts: []string{"example.com"},
+					EnvVar:       reserved,
+				},
+			},
+		}
+		if err := pf.Validate(false); err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected reserved envVar %q to be rejected, got %v", reserved, err)
+		}
+	}
+}

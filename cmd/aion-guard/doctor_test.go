@@ -294,6 +294,135 @@ func TestCLIDoctorUnauthorizedTokenFail(t *testing.T) {
 	}
 }
 
+func TestCLIDoctorRedactsCredentialURLs(t *testing.T) {
+	const (
+		remoteSecret = "supersecret"
+		remoteToken  = "leakme"
+		gateToken    = "leakgate"
+	)
+	assertNoLeak := func(t *testing.T, output string) {
+		t.Helper()
+		for _, secret := range []string{remoteSecret, remoteToken, gateToken} {
+			if strings.Contains(output, secret) {
+				t.Fatalf("doctor output leaked %q:\n%s", secret, output)
+			}
+		}
+	}
+
+	// Client init failure path: credential-bearing remote must be redacted in both JSON and text.
+	rawRemote := "https://user:" + remoteSecret + "@127.0.0.1:49983?token=" + remoteToken
+	rawGate := "http://127.0.0.1:18080/proxy?key=" + gateToken
+	for _, jsonMode := range []bool{true, false} {
+		args := []string{"doctor", "--remote", rawRemote, "--gate-url", rawGate}
+		if jsonMode {
+			args = append(args, "--json")
+		}
+		var out, errBuf bytes.Buffer
+		err := run(context.Background(), args, &out, &errBuf)
+		var exitErr exitCodeError
+		if !errors.As(err, &exitErr) || exitErr.code != 1 {
+			t.Fatalf("expected exitCodeError(1), got %v", err)
+		}
+		combined := out.String() + errBuf.String()
+		assertNoLeak(t, combined)
+		if jsonMode {
+			report := decodeDoctorReport(t, out.String())
+			if report.Remote != "https://127.0.0.1:49983" {
+				t.Fatalf("report.Remote = %q, want redacted https://127.0.0.1:49983", report.Remote)
+			}
+		}
+	}
+
+	// Success path: gate proxy success detail must redact query tokens.
+	const adminToken = "doctor-redact-token"
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+adminToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "linux", Version: "0.1.4"})
+		case "/v2/gate/connectors":
+			_ = json.NewEncoder(w).Encode(client.ConnectorsResponse{Connectors: []client.ConnectorSummary{}})
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-1"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	gateURL := startLocalTCPListener(t) + "/proxy?key=" + gateToken
+
+	for _, jsonMode := range []bool{true, false} {
+		args := []string{
+			"doctor", "--remote", srvURL, "--ca-cert", caPath, "--token", adminToken,
+			"--gate-url", gateURL,
+		}
+		if jsonMode {
+			args = append(args, "--json")
+		}
+		var out, errBuf bytes.Buffer
+		if err := run(context.Background(), args, &out, &errBuf); err != nil {
+			t.Fatalf("doctor gate redaction err: %v (stderr=%s)", err, errBuf.String())
+		}
+		combined := out.String() + errBuf.String()
+		assertNoLeak(t, combined)
+		if !strings.Contains(combined, "/proxy") {
+			t.Fatalf("expected redacted gate path in output:\n%s", combined)
+		}
+		if jsonMode {
+			report := decodeDoctorReport(t, out.String())
+			gate := findDoctorCheck(t, report, "gate_proxy")
+			if gate.Status != doctorStatusPass || !strings.Contains(gate.Detail, "/proxy") {
+				t.Fatalf("unexpected gate_proxy check: %+v", gate)
+			}
+		}
+	}
+
+	// Reachable-path client error: URL embedded in transport error must also be redacted.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+	credRemote := "https://user:" + remoteSecret + "@" + deadAddr + "?token=" + remoteToken
+	var out, errBuf bytes.Buffer
+	err = run(context.Background(), []string{
+		"doctor", "--remote", credRemote, "--ca-cert", caPath, "--token", adminToken,
+		"--gate-url", startLocalTCPListener(t), "--timeout", "500ms", "--json",
+	}, &out, &errBuf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("expected exitCodeError(1) for unreachable cred remote, got %v", err)
+	}
+	assertNoLeak(t, out.String()+errBuf.String())
+	report := decodeDoctorReport(t, out.String())
+	if report.Remote != "https://"+deadAddr {
+		t.Fatalf("report.Remote = %q, want https://%s", report.Remote, deadAddr)
+	}
+}
+
+func TestSanitizeDoctorTextApostropheInURL(t *testing.T) {
+	cases := []string{
+		`dial failed for https://127.0.0.1:49983/health?key=abc'secret`,
+		`dial failed for "https://127.0.0.1:49983/?key=abc'secret"`,
+	}
+	for _, input := range cases {
+		got := sanitizeDoctorText(input)
+		for _, leak := range []string{"secret", "abc"} {
+			if strings.Contains(got, leak) {
+				t.Fatalf("sanitizeDoctorText(%q) leaked %q: %q", input, leak, got)
+			}
+		}
+		if !strings.Contains(got, "https://127.0.0.1:49983") {
+			t.Fatalf("sanitizeDoctorText(%q) lost redacted host: %q", input, got)
+		}
+	}
+}
+
 func TestCLIDoctorPolicyEnv(t *testing.T) {
 	const (
 		presentName = "AION_DOCTOR_PRESENT_VAR"

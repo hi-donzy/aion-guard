@@ -17,6 +17,7 @@ const state = {
   webAuthnEnabled: false,
   pendingReqSeq: 0,
   outboxReqSeq: 0,
+  pointaRepoDir: "",
 };
 
 const el = {
@@ -211,8 +212,23 @@ async function decideApproval(id, allow) {
   }
 }
 
+function currentRepoDir() {
+  return state.repoDir;
+}
+
+function showPointALoading() {
+  el.pendingCount.textContent = "\u2026";
+  el.pendingList.replaceChildren(makeEl("div", "empty", "Loading pending candidates..."));
+  el.outboxCount.textContent = "\u2026";
+  el.outboxList.replaceChildren(makeEl("div", "empty", "Loading outbox..."));
+}
+
 async function refreshPointA() {
   const repoDir = state.repoDir;
+  if (state.pointaRepoDir !== repoDir) {
+    state.pointaRepoDir = repoDir;
+    showPointALoading();
+  }
   const repoParam = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
   await Promise.all([refreshPending(repoParam, repoDir), refreshOutbox(repoParam, repoDir)]);
 }
@@ -383,6 +399,13 @@ async function toggleCandidateDiff(branchId, capturedRepoDir, diffPanel, toggleB
       toggleBtn.textContent = "Inspect Diff";
       return;
     }
+    if (String(diff.branch_id || "").trim() !== branchId) {
+      diffPanel.replaceChildren(
+        makeEl("div", "empty", "Diff rejected: branch_id mismatch; refusing to render.")
+      );
+      toggleBtn.textContent = "Hide Diff";
+      return;
+    }
     renderCandidateDiff(diffPanel, diff);
     diffPanel.dataset.loaded = "1";
     toggleBtn.textContent = "Hide Diff";
@@ -421,12 +444,14 @@ async function discardCandidate(branchId, capturedRepoDir) {
         reason,
       }),
     });
-    showBanner(`Discarded ${res.branch_id || branchId} (${res.status || "discarded"}).`, "ok");
-    if (state.repoDir === capturedRepoDir) {
+    if (capturedRepoDir === currentRepoDir()) {
+      showBanner(`Discarded ${res.branch_id || branchId} (${res.status || "discarded"}).`, "ok");
       await refreshPointA();
     }
   } catch (err) {
-    showBanner(`Discard failed: ${err.message}`, "err");
+    if (capturedRepoDir === currentRepoDir()) {
+      showBanner(`Discard failed: ${err.message}`, "err");
+    }
   }
 }
 
@@ -684,6 +709,7 @@ el.refreshApprovalsBtn.addEventListener("click", refreshApprovals);
 el.refreshPointaBtn.addEventListener("click", refreshPointA);
 el.repoDirInput.addEventListener("change", () => {
   state.repoDir = el.repoDirInput.value.trim();
+  showPointALoading();
   refreshPointA();
 });
 el.eventsBoxFilter.addEventListener("change", () => {

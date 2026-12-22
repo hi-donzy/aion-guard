@@ -306,3 +306,32 @@ func TestBuildEnvPolicyHostMappingAndCustomEnvVar(t *testing.T) {
 		t.Fatalf("expected x-goog-api-key fallback to GEMINI_API_KEY, got %q", envMap["GEMINI_API_KEY"])
 	}
 }
+
+func TestBuildEnvRejectsReservedPolicyEnvVar(t *testing.T) {
+	for _, reserved := range []string{
+		"HTTPS_PROXY",
+		"NO_PROXY",
+		"BOLE_GATE",
+		"BOLE_TOKEN",
+		"OPENAI_BASE_URL",
+	} {
+		pf := &policy.PolicyFile{
+			Secrets: []policy.PolicySecretItem{
+				{
+					Header:       "X-Key",
+					Placeholder:  "PHANTOM_RESERVED",
+					RealValue:    "${REAL_KEY}",
+					AllowedHosts: []string{"api.openai.com"},
+					EnvVar:       reserved,
+				},
+			},
+		}
+		_, _, _, err := wrap.BuildEnv(nil, wrap.Options{
+			GateURL: "http://127.0.0.1:9443",
+			Policy:  pf,
+		})
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Fatalf("expected reserved envVar %q to fail closed, got %v", reserved, err)
+		}
+	}
+}

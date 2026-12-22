@@ -439,6 +439,10 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		writeClientError(w, err)
 		return
 	}
+	if resp == nil || strings.TrimSpace(resp.BranchID) != branch {
+		writeErrorJSON(w, http.StatusBadGateway, "upstream diff branch_id mismatch")
+		return
+	}
 	if err := client.VerifyDiffDigest(resp); err != nil {
 		writeErrorJSON(w, http.StatusBadGateway, err.Error())
 		return

@@ -141,6 +141,11 @@ func BuildEnv(baseEnv []string, opts Options) (env []string, stripped []string, 
 
 	if opts.Policy != nil {
 		for _, s := range opts.Policy.Secrets {
+			if envVar := strings.TrimSpace(s.EnvVar); envVar != "" && policy.IsReservedEnvVar(envVar) {
+				return nil, nil, nil, fmt.Errorf("wrap: policy envVar %q is reserved and cannot be overridden", envVar)
+			}
+		}
+		for _, s := range opts.Policy.Secrets {
 			placeholder := strings.TrimSpace(s.Placeholder)
 			if placeholder == "" {
 				continue

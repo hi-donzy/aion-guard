@@ -430,6 +430,15 @@ func TestDiffAndDiscardAPIRoutes(t *testing.T) {
 					DiffDigest: "0000000000000000000000000000000000000000000000000000000000000000",
 					Files:      diffFiles,
 				})
+			case "br-mismatch":
+				// Valid digest for the returned files, but bound to a different branch_id.
+				_ = json.NewEncoder(w).Encode(client.DiffResponse{
+					BranchID:   "other-branch",
+					Revision:   "r3",
+					Base:       "base-1",
+					DiffDigest: validDigest,
+					Files:      diffFiles,
+				})
 			default:
 				w.WriteHeader(http.StatusNotFound)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "branch not found"})
@@ -515,6 +524,15 @@ func TestDiffAndDiscardAPIRoutes(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "diff_digest verification failed") {
 		t.Fatalf("tampered diff body = %s", rec.Body.String())
+	}
+
+	// Branch-id mismatch fails closed with 502 even when diff_digest is valid.
+	rec = do(http.MethodGet, "/api/diff?branch=br-mismatch", "127.0.0.1:49991", "", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("branch mismatch diff status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "branch_id mismatch") {
+		t.Fatalf("branch mismatch diff body = %s", rec.Body.String())
 	}
 
 	// Missing branch -> 400.
