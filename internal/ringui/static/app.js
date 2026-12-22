@@ -15,6 +15,8 @@ const state = {
   events: [],
   streaming: true,
   webAuthnEnabled: false,
+  pendingReqSeq: 0,
+  outboxReqSeq: 0,
 };
 
 const el = {
@@ -210,13 +212,17 @@ async function decideApproval(id, allow) {
 }
 
 async function refreshPointA() {
-  const repoParam = state.repoDir ? `?repoDir=${encodeURIComponent(state.repoDir)}` : "";
-  await Promise.all([refreshPending(repoParam), refreshOutbox(repoParam)]);
+  const repoDir = state.repoDir;
+  const repoParam = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
+  await Promise.all([refreshPending(repoParam, repoDir), refreshOutbox(repoParam, repoDir)]);
 }
 
-async function refreshPending(repoParam) {
+async function refreshPending(repoParam, repoDir) {
+  const seq = ++state.pendingReqSeq;
+  const targetRepoDir = repoDir !== undefined ? repoDir : state.repoDir;
   try {
     const data = await apiFetch(`/api/pending${repoParam}`);
+    if (seq !== state.pendingReqSeq) return;
     const candidates = Array.isArray(data.candidates) ? data.candidates : [];
     el.pendingCount.textContent = String(candidates.length);
     el.pendingList.replaceChildren();
@@ -228,6 +234,10 @@ async function refreshPending(repoParam) {
       const proof = cand.proof || {};
       const brief = proof.brief || {};
       const card = makeEl("div", "card");
+      // Bind every action to the originating branch + repoDir captured at render time,
+      // never to the mutable live RepoDir input.
+      const capturedBranchId = String(cand.branch_id || "");
+      const capturedRepoDir = targetRepoDir;
 
       const head = makeEl("div", "card-head");
       head.appendChild(makeEl("span", "mono", `branch=${cand.branch_id} goal=${cand.goal_id}`));
@@ -253,21 +263,176 @@ async function refreshPending(repoParam) {
         card.appendChild(makeEl("pre", "preview", previews.join("\n---\n")));
       }
 
+      const diffPanel = makeEl("div", "diff-panel hidden");
+
       const actions = makeEl("div", "card-actions");
       const sealBtn = makeEl("button", "btn btn-seal", "Sign & Release across Point-A (Ring Seal)");
       sealBtn.type = "button";
-      sealBtn.addEventListener("click", () => sealAndCollapse(cand));
+      sealBtn.addEventListener("click", () => sealAndCollapse(cand, capturedRepoDir));
       actions.appendChild(sealBtn);
+
+      const inspectBtn = makeEl("button", "btn btn-ghost", "Inspect Diff");
+      inspectBtn.type = "button";
+      inspectBtn.addEventListener("click", () =>
+        toggleCandidateDiff(capturedBranchId, capturedRepoDir, diffPanel, inspectBtn)
+      );
+      actions.appendChild(inspectBtn);
+
+      const discardBtn = makeEl("button", "btn btn-deny", "Discard");
+      discardBtn.type = "button";
+      discardBtn.addEventListener("click", () => discardCandidate(capturedBranchId, capturedRepoDir));
+      actions.appendChild(discardBtn);
+
       card.appendChild(actions);
+      card.appendChild(diffPanel);
       el.pendingList.appendChild(card);
     }
   } catch (err) {
+    if (seq !== state.pendingReqSeq) return;
     el.pendingList.replaceChildren(makeEl("div", "empty", `Pending unavailable: ${err.message}`));
   }
 }
 
-async function sealAndCollapse(cand) {
+function diffLineClass(line) {
+  if (line.startsWith("@@")) return "diff-line diff-hunk";
+  if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
+    return "diff-line diff-meta";
+  }
+  if (line.startsWith("+")) return "diff-line diff-add";
+  if (line.startsWith("-")) return "diff-line diff-del";
+  return "diff-line";
+}
+
+function renderUnifiedDiff(container, unified) {
+  const pre = makeEl("pre", "diff-view");
+  const lines = String(unified || "").replace(/\r\n/g, "\n").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  for (const line of lines) {
+    pre.appendChild(makeEl("span", diffLineClass(line), `${line}\n`));
+  }
+  container.appendChild(pre);
+}
+
+function renderCandidateDiff(container, diff) {
+  container.replaceChildren();
+
+  const head = makeEl("div", "diff-head");
+  head.appendChild(
+    makeEl("span", "status-tag tag-acked", `verified diff_digest: ${truncateDigest(diff.diff_digest)}`)
+  );
+  head.appendChild(makeEl("span", "mono", `files=${diff.total_files ?? 0}`));
+  head.appendChild(makeEl("span", "mono", `+${diff.total_additions ?? 0} / -${diff.total_deletions ?? 0}`));
+  if (diff.truncated) {
+    head.appendChild(makeEl("span", "status-tag tag-unknown", "TRUNCATED"));
+  }
+  container.appendChild(head);
+
+  const files = Array.isArray(diff.files) ? diff.files : [];
+  if (files.length === 0) {
+    container.appendChild(makeEl("div", "empty", "No file changes in this candidate."));
+    return;
+  }
+  for (const f of files) {
+    const fileBox = makeEl("div", "diff-file");
+    const fileHead = makeEl("div", "diff-file-head");
+    fileHead.appendChild(makeEl("span", "mono", `${f.op || "change"} ${f.path || ""}`));
+    fileHead.appendChild(makeEl("span", "mono", `+${f.additions ?? 0} / -${f.deletions ?? 0}`));
+    if (f.binary) {
+      fileHead.appendChild(makeEl("span", "status-tag tag-draft", "BINARY"));
+    }
+    if (f.truncated) {
+      fileHead.appendChild(makeEl("span", "status-tag tag-unknown", "TRUNCATED"));
+    }
+    fileBox.appendChild(fileHead);
+
+    if (f.binary) {
+      fileBox.appendChild(makeEl("div", "empty", f.note || "Binary file; unified diff omitted."));
+    } else if (f.unified) {
+      renderUnifiedDiff(fileBox, f.unified);
+    } else if (f.note) {
+      fileBox.appendChild(makeEl("div", "empty", f.note));
+    } else {
+      fileBox.appendChild(makeEl("div", "empty", "No unified diff content."));
+    }
+    container.appendChild(fileBox);
+  }
+}
+
+async function toggleCandidateDiff(branchId, capturedRepoDir, diffPanel, toggleBtn) {
+  if (diffPanel.dataset.loaded === "1") {
+    const nowHidden = diffPanel.classList.toggle("hidden");
+    toggleBtn.textContent = nowHidden ? "Inspect Diff" : "Hide Diff";
+    return;
+  }
+  if (!branchId) {
+    showBanner("Cannot inspect diff: candidate has no branch_id.", "err");
+    return;
+  }
+  toggleBtn.disabled = true;
+  diffPanel.classList.remove("hidden");
+  diffPanel.replaceChildren(makeEl("div", "empty", "Loading verified diff..."));
+  try {
+    const params = new URLSearchParams();
+    if (capturedRepoDir) params.set("repoDir", capturedRepoDir);
+    params.set("branch", branchId);
+    const diff = await apiFetch(`/api/diff?${params.toString()}`);
+    if (state.repoDir !== capturedRepoDir) {
+      // RepoDir switched while the request was in flight: drop the stale cross-repo response.
+      diffPanel.replaceChildren();
+      diffPanel.classList.add("hidden");
+      toggleBtn.textContent = "Inspect Diff";
+      return;
+    }
+    renderCandidateDiff(diffPanel, diff);
+    diffPanel.dataset.loaded = "1";
+    toggleBtn.textContent = "Hide Diff";
+  } catch (err) {
+    if (state.repoDir !== capturedRepoDir) {
+      diffPanel.replaceChildren();
+      diffPanel.classList.add("hidden");
+      toggleBtn.textContent = "Inspect Diff";
+      return;
+    }
+    diffPanel.replaceChildren(makeEl("div", "empty", `Diff unavailable: ${err.message}`));
+  } finally {
+    toggleBtn.disabled = false;
+  }
+}
+
+async function discardCandidate(branchId, capturedRepoDir) {
   clearBanner();
+  if (!branchId) {
+    showBanner("Cannot discard: candidate has no branch_id.", "err");
+    return;
+  }
+  let reason = "";
+  if (typeof window !== "undefined" && typeof window.prompt === "function") {
+    const answer = window.prompt(`Optional discard reason for ${branchId} (Cancel aborts):`, "");
+    if (answer === null) return;
+    reason = String(answer).trim();
+  }
+  try {
+    const res = await apiFetch("/api/discard", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        repo_dir: capturedRepoDir,
+        branch_id: branchId,
+        reason,
+      }),
+    });
+    showBanner(`Discarded ${res.branch_id || branchId} (${res.status || "discarded"}).`, "ok");
+    if (state.repoDir === capturedRepoDir) {
+      await refreshPointA();
+    }
+  } catch (err) {
+    showBanner(`Discard failed: ${err.message}`, "err");
+  }
+}
+
+async function sealAndCollapse(cand, capturedRepoDir) {
+  clearBanner();
+  const targetRepoDir = capturedRepoDir !== undefined ? capturedRepoDir : state.repoDir;
   try {
     if (!state.ringIdentity) {
       throw new Error("Pair Edge Ring before signing a Ring Seal");
@@ -283,26 +448,32 @@ async function sealAndCollapse(cand) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        repo_dir: state.repoDir,
+        repo_dir: targetRepoDir,
         branch_id: cand.branch_id,
         seal,
       }),
     });
     showBanner(`Collapsed ${cand.branch_id}: tx=${res.tx_id} rev=${res.new_revision}`, "ok");
-    await refreshPointA();
+    if (state.repoDir === targetRepoDir) {
+      await refreshPointA();
+    }
   } catch (err) {
     showBanner(`Ring Seal collapse failed: ${err.message}`, "err");
   }
 }
 
-async function refreshOutbox(repoParam) {
-  if (!state.repoDir) {
+async function refreshOutbox(repoParam, repoDir) {
+  const seq = ++state.outboxReqSeq;
+  const targetRepoDir = repoDir !== undefined ? repoDir : state.repoDir;
+  if (!targetRepoDir) {
+    if (seq !== state.outboxReqSeq) return;
     el.outboxCount.textContent = "0";
     el.outboxList.replaceChildren(makeEl("div", "empty", "Set RepoDir above to inspect outbox."));
     return;
   }
   try {
     const data = await apiFetch(`/api/outbox${repoParam}`);
+    if (seq !== state.outboxReqSeq) return;
     const items = Array.isArray(data.items) ? data.items : [];
     const proxyStaged = Array.isArray(data.proxy_staged) ? data.proxy_staged : [];
     el.outboxCount.textContent = String(items.length + proxyStaged.length);
@@ -341,13 +512,13 @@ async function refreshOutbox(repoParam) {
         if (status === "draft") {
           const cancelBtn = makeEl("button", "btn btn-deny", "Cancel");
           cancelBtn.type = "button";
-          cancelBtn.addEventListener("click", () => cancelOutboxItem(it.id));
+          cancelBtn.addEventListener("click", () => cancelOutboxItem(it.id, targetRepoDir));
           actions.appendChild(cancelBtn);
         }
         if (status === "pending") {
           const retryBtn = makeEl("button", "btn btn-primary", "Retry Dispatch");
           retryBtn.type = "button";
-          retryBtn.addEventListener("click", () => dispatchOutboxItem(it));
+          retryBtn.addEventListener("click", () => dispatchOutboxItem(it, targetRepoDir));
           actions.appendChild(retryBtn);
         }
         card.appendChild(actions);
@@ -373,46 +544,53 @@ async function refreshOutbox(repoParam) {
       const actions = makeEl("div", "card-actions");
       const cancelBtn = makeEl("button", "btn btn-deny", "Cancel");
       cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => cancelOutboxItem(ps.id));
+      cancelBtn.addEventListener("click", () => cancelOutboxItem(ps.id, targetRepoDir));
       actions.appendChild(cancelBtn);
       card.appendChild(actions);
 
       el.outboxList.appendChild(card);
     }
   } catch (err) {
+    if (seq !== state.outboxReqSeq) return;
     el.outboxList.replaceChildren(makeEl("div", "empty", `Outbox error: ${err.message}`));
   }
 }
 
-async function cancelOutboxItem(actionId) {
+async function cancelOutboxItem(actionId, repoDir) {
   clearBanner();
+  const targetRepoDir = repoDir !== undefined ? repoDir : state.repoDir;
   try {
     await apiFetch("/api/outbox/cancel", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ repo_dir: state.repoDir, action_id: actionId }),
+      body: JSON.stringify({ repo_dir: targetRepoDir, action_id: actionId }),
     });
     showBanner(`Cancelled outbox action ${actionId}.`, "ok");
-    await refreshPointA();
+    if (state.repoDir === targetRepoDir) {
+      await refreshPointA();
+    }
   } catch (err) {
     showBanner(`Cancel failed: ${err.message}`, "err");
   }
 }
 
-async function dispatchOutboxItem(item) {
+async function dispatchOutboxItem(item, repoDir) {
   clearBanner();
+  const targetRepoDir = repoDir !== undefined ? repoDir : state.repoDir;
   try {
     const res = await apiFetch("/api/outbox/dispatch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        repo_dir: state.repoDir,
+        repo_dir: targetRepoDir,
         tx_id: item.tx_id || "",
         action_id: item.id,
       }),
     });
     showBanner(`Dispatched ${item.id}: rev=${res.new_revision}`, "ok");
-    await refreshPointA();
+    if (state.repoDir === targetRepoDir) {
+      await refreshPointA();
+    }
   } catch (err) {
     showBanner(`Dispatch failed: ${err.message}`, "err");
   }

@@ -384,3 +384,65 @@ th {
   font-size: 13px;
   padding: 10px 0;
 }
+
+.diff-panel {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.diff-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.diff-file {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+
+.diff-file-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.diff-view {
+  margin: 4px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow: auto;
+}
+
+.diff-line {
+  display: inline;
+}
+
+.diff-add {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.diff-del {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.diff-hunk {
+  color: #7dd3fc;
+}
+
+.diff-meta {
+  color: var(--muted);
+}

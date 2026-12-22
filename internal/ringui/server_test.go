@@ -5,17 +5,21 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -343,5 +347,236 @@ func TestEndToEndAPIRoutes(t *testing.T) {
 	})
 	if !strings.Contains(rec.Body.String(), `"tx-2"`) {
 		t.Fatalf("unexpected /api/collapse: %s", rec.Body.String())
+	}
+}
+
+func computeDiffDigest(base string, files []client.FileDiffView) string {
+	type nf struct{ op, path, sha string }
+	norm := make([]nf, 0, len(files))
+	for _, f := range files {
+		norm = append(norm, nf{op: f.Op, path: strings.ReplaceAll(f.Path, "\\", "/"), sha: f.SHA256})
+	}
+	sort.Slice(norm, func(i, j int) bool { return norm[i].path < norm[j].path })
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s\n", base)
+	for _, f := range norm {
+		fmt.Fprintf(h, "%s:%s:%s\n", f.op, f.path, f.sha)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestDiffAndDiscardAPIRoutes(t *testing.T) {
+	diffFiles := []client.FileDiffView{
+		{
+			Path:      "README.md",
+			Op:        "modify",
+			SHA256:    "sha-readme",
+			OldSize:   12,
+			NewSize:   18,
+			Additions: 2,
+			Deletions: 1,
+			Unified:   "@@ -1,2 +1,3 @@\n-old line\n+new line\n+extra line",
+		},
+		{
+			Path:      "assets/logo.png",
+			Op:        "add",
+			SHA256:    "sha-logo",
+			NewSize:   1024,
+			Additions: 0,
+			Deletions: 0,
+			Binary:    true,
+			Note:      "binary file",
+		},
+	}
+	validDigest := computeDiffDigest("base-1", diffFiles)
+
+	cli := startMockBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret-admin-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/diff":
+			q := r.URL.Query()
+			repoDir := q.Get("repoDir")
+			if repoDir != "/srv/repo" && repoDir != "/srv/default-repo" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected repoDir: " + repoDir})
+				return
+			}
+			switch q.Get("branch") {
+			case "br-1":
+				if got := q.Get("maxBytes"); got != "" && got != "4096" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected maxBytes: " + got})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(client.DiffResponse{
+					BranchID:       "br-1",
+					Revision:       "r1",
+					Base:           "base-1",
+					DiffDigest:     validDigest,
+					ProposalDigest: "prop-1",
+					TotalFiles:     len(diffFiles),
+					TotalAdditions: 2,
+					TotalDeletions: 1,
+					Files:          diffFiles,
+				})
+			case "br-tampered":
+				_ = json.NewEncoder(w).Encode(client.DiffResponse{
+					BranchID:   "br-tampered",
+					Revision:   "r2",
+					Base:       "base-1",
+					DiffDigest: "0000000000000000000000000000000000000000000000000000000000000000",
+					Files:      diffFiles,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "branch not found"})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/discard":
+			var req client.DiscardRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.RepoDir != "/srv/repo" && req.RepoDir != "/srv/default-repo" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected repo_dir: " + req.RepoDir})
+				return
+			}
+			if req.BranchID != "br-1" && req.BranchID != "br-2" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "branch not found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.DiscardResponse{Status: "discarded", BranchID: req.BranchID})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	srv, err := ringui.NewServer(cli, ringui.DefaultListenAddr, "/srv/default-repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	do := func(method, path, host, origin string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Host = host
+		if method == http.MethodPost {
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// GET /api/diff success with explicit repoDir and maxBytes.
+	rec := do(http.MethodGet, "/api/diff?branch=br-1&repoDir=/srv/repo&maxBytes=4096", "127.0.0.1:49991", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diff status = %d: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`"branch_id":"br-1"`,
+		`"diff_digest":"` + validDigest + `"`,
+		`"path":"README.md"`,
+		`"path":"assets/logo.png"`,
+		`"binary":true`,
+		`@@ -1,2 +1,3 @@`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /api/diff body missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "secret-admin-token") {
+		t.Fatal("bearer token leaked in /api/diff response")
+	}
+
+	// Default repoDir is applied when omitted.
+	rec = do(http.MethodGet, "/api/diff?branch=br-1", "127.0.0.1:49991", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diff default repo status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Tampered digest fails closed with 502 Bad Gateway.
+	rec = do(http.MethodGet, "/api/diff?branch=br-tampered", "127.0.0.1:49991", "", nil)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("tampered diff status = %d, want 502: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "diff_digest verification failed") {
+		t.Fatalf("tampered diff body = %s", rec.Body.String())
+	}
+
+	// Missing branch -> 400.
+	rec = do(http.MethodGet, "/api/diff", "127.0.0.1:49991", "", nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing branch status = %d, want 400", rec.Code)
+	}
+
+	// Invalid maxBytes -> 400.
+	for _, badMax := range []string{"-1", "abc"} {
+		rec = do(http.MethodGet, "/api/diff?branch=br-1&maxBytes="+badMax, "127.0.0.1:49991", "", nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("maxBytes=%s status = %d, want 400", badMax, rec.Code)
+		}
+	}
+
+	// Non-loopback Host rejected on /api/diff.
+	rec = do(http.MethodGet, "/api/diff?branch=br-1", "evil.example.com:49991", "", nil)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback host /api/diff status = %d, want 403", rec.Code)
+	}
+
+	// POST /api/discard success.
+	rec = do(http.MethodPost, "/api/discard", "127.0.0.1:49991", "http://127.0.0.1:49991", client.DiscardRequest{
+		RepoDir:  "/srv/repo",
+		BranchID: "br-1",
+		Reason:   "stale candidate",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/discard status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"discarded"`) || !strings.Contains(rec.Body.String(), `"branch_id":"br-1"`) {
+		t.Fatalf("unexpected /api/discard body: %s", rec.Body.String())
+	}
+
+	// Default repoDir applied on discard when repo_dir is omitted.
+	rec = do(http.MethodPost, "/api/discard", "127.0.0.1:49991", "http://127.0.0.1:49991", map[string]string{
+		"branch_id": "br-2",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/discard default repo status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Missing branch_id -> 400.
+	rec = do(http.MethodPost, "/api/discard", "127.0.0.1:49991", "http://127.0.0.1:49991", map[string]string{
+		"repo_dir": "/srv/repo",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/discard missing branch_id status = %d, want 400", rec.Code)
+	}
+
+	// Cross-origin and missing-Origin POSTs rejected with 403.
+	rec = do(http.MethodPost, "/api/discard", "127.0.0.1:49991", "http://evil.example.com", map[string]string{
+		"branch_id": "br-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin /api/discard status = %d, want 403", rec.Code)
+	}
+	rec = do(http.MethodPost, "/api/discard", "127.0.0.1:49991", "", map[string]string{
+		"branch_id": "br-1",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing-Origin /api/discard status = %d, want 403", rec.Code)
 	}
 }

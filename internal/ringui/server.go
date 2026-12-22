@@ -87,6 +87,8 @@ func NewServer(cli *client.Client, listenAddr, defaultRepoDir string) (*Server, 
 	mux.HandleFunc("POST /api/outbox/dispatch", s.handleOutboxDispatch)
 	mux.HandleFunc("GET /api/pending", s.handlePending)
 	mux.HandleFunc("POST /api/collapse", s.handleCollapse)
+	mux.HandleFunc("GET /api/diff", s.handleDiff)
+	mux.HandleFunc("POST /api/discard", s.handleDiscard)
 	mux.Handle("/", http.FileServer(http.FS(sub)))
 
 	s.handler = s.securityMiddleware(mux)
@@ -405,6 +407,61 @@ func (s *Server) handleCollapse(w http.ResponseWriter, r *http.Request) {
 		req.RepoDir = s.defaultRepoDir
 	}
 	resp, err := s.client.Collapse(r.Context(), req)
+	if err != nil {
+		writeClientError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	branch := strings.TrimSpace(q.Get("branch"))
+	if branch == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "branch query parameter is required")
+		return
+	}
+	repoDir := strings.TrimSpace(q.Get("repoDir"))
+	if repoDir == "" {
+		repoDir = s.defaultRepoDir
+	}
+	maxBytes := 0
+	if rawMax := strings.TrimSpace(q.Get("maxBytes")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n < 0 {
+			writeErrorJSON(w, http.StatusBadRequest, "invalid maxBytes query parameter")
+			return
+		}
+		maxBytes = n
+	}
+	resp, err := s.client.Diff(r.Context(), repoDir, branch, maxBytes)
+	if err != nil {
+		writeClientError(w, err)
+		return
+	}
+	if err := client.VerifyDiffDigest(resp); err != nil {
+		writeErrorJSON(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleDiscard(w http.ResponseWriter, r *http.Request) {
+	var req client.DiscardRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.RepoDir = strings.TrimSpace(req.RepoDir)
+	if req.RepoDir == "" {
+		req.RepoDir = s.defaultRepoDir
+	}
+	req.BranchID = strings.TrimSpace(req.BranchID)
+	if req.BranchID == "" {
+		writeErrorJSON(w, http.StatusBadRequest, "branch_id is required")
+		return
+	}
+	resp, err := s.client.Discard(r.Context(), req)
 	if err != nil {
 		writeClientError(w, err)
 		return
