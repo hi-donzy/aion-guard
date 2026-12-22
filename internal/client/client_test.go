@@ -1015,6 +1015,9 @@ func TestGateSessionEndpoints(t *testing.T) {
 				case "missing-token":
 					w.WriteHeader(http.StatusCreated)
 					_, _ = w.Write([]byte(`{"session_id":"missing-token","token":"","repo_dir":"/srv/repo","expires_at":"2026-12-22T00:05:00Z","ttl_seconds":300,"taint_watermark":0}`))
+				case "orphan-session":
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"token":"bxs_orphan","session_id":""}`))
 				case "conflict":
 					w.WriteHeader(http.StatusConflict)
 					_ = json.NewEncoder(w).Encode(map[string]string{"error": "session already exists"})
@@ -1100,6 +1103,18 @@ func TestGateSessionEndpoints(t *testing.T) {
 	// Empty token in 201 receipt fails closed.
 	if _, err := cli.CreateGateSession(ctx, client.GateSessionRequest{SessionID: "missing-token"}); err == nil || !strings.Contains(err.Error(), "token") {
 		t.Fatalf("expected empty token receipt to fail closed, got %v", err)
+	}
+
+	// Non-empty token with empty session_id fails closed and best-effort revokes the orphan token.
+	revokesBefore := revokeCalls
+	if _, err := cli.CreateGateSession(ctx, client.GateSessionRequest{SessionID: "orphan-session"}); err == nil || !strings.Contains(err.Error(), "session_id") {
+		t.Fatalf("expected orphan token receipt to fail closed, got %v", err)
+	}
+	if revokeCalls != revokesBefore+1 {
+		t.Fatalf("expected 1 orphan cleanup revoke (calls %d -> %d)", revokesBefore, revokeCalls)
+	}
+	if gotRevokeMethod != http.MethodDelete || gotRevokeQuery != "" || gotRevokeBody != `{"token":"bxs_orphan"}` {
+		t.Fatalf("unexpected orphan revoke request: method=%q query=%q body=%q", gotRevokeMethod, gotRevokeQuery, gotRevokeBody)
 	}
 
 	// Negative TTL fails before any network call.

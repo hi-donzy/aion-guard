@@ -126,6 +126,9 @@ func ValidateGateURL(gateURL string) (string, error) {
 	if u.User != nil {
 		return "", errors.New("wrap: gate URL must not contain userinfo credentials")
 	}
+	if strings.ContainsAny(raw, "?#") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("wrap: gate URL must not contain a query string or fragment")
+	}
 	switch strings.ToLower(u.Scheme) {
 	case "https":
 	case "http":
@@ -183,9 +186,15 @@ func BuildEnv(baseEnv []string, opts Options) (env []string, stripped []string, 
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("wrap: invalid gate URL: %w", err)
 		}
-		u.User = url.UserPassword("bole", tok)
-		proxyURL := u.String()
-		scopedBase := gateURL + "/box/" + tok
+		if u.Path != "" && u.Path != "/" {
+			return nil, nil, nil, fmt.Errorf("wrap: gate URL path %q is not allowed with an ephemeral session (must be root)", u.Path)
+		}
+		proxyURL := (&url.URL{
+			Scheme: u.Scheme,
+			User:   url.UserPassword("bole", tok),
+			Host:   u.Host,
+		}).String()
+		scopedBase := u.Scheme + "://" + u.Host + "/box/" + tok
 
 		injected["HTTP_PROXY"] = proxyURL
 		injected["HTTPS_PROXY"] = proxyURL

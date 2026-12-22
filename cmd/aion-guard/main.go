@@ -572,6 +572,40 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		return errors.New("wrap: command is required after -- (unless --dry-run is set)")
 	}
 
+	// Local validation must run before any remote session is minted on boled.
+	var pf *policy.PolicyFile
+	if p := strings.TrimSpace(policyPath); p != "" {
+		loaded, err := policy.LoadPolicyFile(p)
+		if err != nil {
+			return err
+		}
+		if err := loaded.Validate(false); err != nil {
+			return err
+		}
+		pf = &loaded
+	}
+
+	resolvedAgentToken := strings.TrimSpace(agentToken)
+	if resolvedAgentToken == "" && strings.TrimSpace(agentTokenFile) != "" {
+		b, err := os.ReadFile(strings.TrimSpace(agentTokenFile))
+		if err != nil {
+			return fmt.Errorf("wrap: read agent-token-file: %w", err)
+		}
+		resolvedAgentToken = strings.TrimSpace(string(b))
+		if resolvedAgentToken == "" {
+			return fmt.Errorf("wrap: agent-token-file %q is empty", agentTokenFile)
+		}
+	}
+
+	placeholders := make(map[string]string, len(placeholderArgs))
+	for _, item := range placeholderArgs {
+		k, v, ok := strings.Cut(item, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("wrap: invalid --placeholder %q (expected KEY=VALUE)", item)
+		}
+		placeholders[strings.TrimSpace(k)] = v
+	}
+
 	var sessionToken string
 	var resolvedSessionID string
 	var receiptGateURL string
@@ -631,39 +665,6 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		gateURL = arch.GateURL
 	}
 
-	var pf *policy.PolicyFile
-	if p := strings.TrimSpace(policyPath); p != "" {
-		loaded, err := policy.LoadPolicyFile(p)
-		if err != nil {
-			return err
-		}
-		if err := loaded.Validate(false); err != nil {
-			return err
-		}
-		pf = &loaded
-	}
-
-	resolvedAgentToken := strings.TrimSpace(agentToken)
-	if resolvedAgentToken == "" && strings.TrimSpace(agentTokenFile) != "" {
-		b, err := os.ReadFile(strings.TrimSpace(agentTokenFile))
-		if err != nil {
-			return fmt.Errorf("wrap: read agent-token-file: %w", err)
-		}
-		resolvedAgentToken = strings.TrimSpace(string(b))
-		if resolvedAgentToken == "" {
-			return fmt.Errorf("wrap: agent-token-file %q is empty", agentTokenFile)
-		}
-	}
-
-	placeholders := make(map[string]string, len(placeholderArgs))
-	for _, item := range placeholderArgs {
-		k, v, ok := strings.Cut(item, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			return fmt.Errorf("wrap: invalid --placeholder %q (expected KEY=VALUE)", item)
-		}
-		placeholders[strings.TrimSpace(k)] = v
-	}
-
 	opts := wrap.Options{
 		GateURL:      gateURL,
 		Remote:       cfg.remote,
@@ -699,11 +700,19 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 			}
 			redactedInjected[k] = redact(v)
 		}
+		redactedStripped := make([]string, len(stripped))
+		for i, s := range stripped {
+			redactedStripped[i] = redact(s)
+		}
+		redactedCommand := make([]string, len(cmdArgs))
+		for i, arg := range cmdArgs {
+			redactedCommand[i] = redact(arg)
+		}
 		out := wrapDryRunOutput{
 			GateURL:  redact(redactedInjected["BOLE_GATE"]),
-			Stripped: stripped,
+			Stripped: redactedStripped,
 			Injected: redactedInjected,
-			Command:  cmdArgs,
+			Command:  redactedCommand,
 		}
 		if cfg.jsonOut {
 			return writeJSON(stdout, out)

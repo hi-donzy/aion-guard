@@ -445,6 +445,11 @@ func (c *Client) CreateGateSession(ctx context.Context, req GateSessionRequest) 
 		return nil, err
 	}
 	if strings.TrimSpace(out.SessionID) == "" {
+		if tok := strings.TrimSpace(out.Token); tok != "" {
+			revokeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = c.RevokeGateSession(revokeCtx, tok)
+		}
 		return nil, errors.New("client: gate session receipt missing session_id")
 	}
 	if strings.TrimSpace(out.Token) == "" {

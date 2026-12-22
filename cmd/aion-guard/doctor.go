@@ -295,7 +295,16 @@ func collectDoctorChecks(ctx context.Context, cli *client.Client, opts doctorOpt
 			Detail: "gate URL not configured (--gate-url, BOLE_GATE_URL, or /v2/architecture gate_url)",
 		})
 	} else {
-		normalized, err := wrap.ValidateGateURL(gateURL)
+		// Strip query/fragment (which may carry tokens) before validating; the
+		// wrap gate URL contract forbids them and dialing only needs scheme/host.
+		validateURL := gateURL
+		if u, perr := url.Parse(gateURL); perr == nil {
+			u.RawQuery = ""
+			u.ForceQuery = false
+			u.Fragment = ""
+			validateURL = u.String()
+		}
+		normalized, err := wrap.ValidateGateURL(validateURL)
 		if err != nil {
 			checks = append(checks, doctorCheck{
 				Name:   "gate_proxy",

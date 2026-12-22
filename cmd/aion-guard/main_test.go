@@ -530,6 +530,7 @@ func TestCLIWrapSessionLifecycle(t *testing.T) {
 	t.Setenv("BOLE_REMOTE", "")
 	t.Setenv("BOLE_GATE_URL", "")
 	t.Setenv("BOLE_REPO_DIR", "")
+	t.Setenv("preview_ephemeral_token_API_KEY", "real-secret")
 
 	shPath, err := exec.LookPath("sh")
 	if err != nil {
@@ -704,6 +705,9 @@ func TestCLIWrapSessionLifecycle(t *testing.T) {
 	if dryOut.Injected["BOLE_SESSION_ID"] != "dry-sess" || dryOut.Injected["BOLE_BOX_ID"] != "dry-sess" {
 		t.Fatalf("unexpected dry-run session IDs: %+v", dryOut.Injected)
 	}
+	if !strings.Contains(strings.Join(dryOut.Stripped, ","), "[REDACTED]_API_KEY") {
+		t.Fatalf("dry-run Stripped did not redact preview token: %+v", dryOut.Stripped)
+	}
 
 	// Dry-run with --session-ttl only (implies --session), remote discovery via architecture, zero POST.
 	out.Reset()
@@ -745,8 +749,55 @@ func TestCLIWrapSessionLifecycle(t *testing.T) {
 		t.Fatal("human dry-run leaked preview session token")
 	}
 	if !strings.Contains(out.String(), "Gate URL: https://203.0.113.55:9443/box/[REDACTED]") ||
-		!strings.Contains(out.String(), "  BOLE_BOX_ID=wrap-preview") {
+		!strings.Contains(out.String(), "  BOLE_BOX_ID=wrap-preview") ||
+		!strings.Contains(out.String(), "[REDACTED]_API_KEY") {
 		t.Fatalf("unexpected human dry-run output:\n%s", out.String())
+	}
+
+	// Dry-run redacts the preview token echoed in cmdArgs for both JSON and text output.
+	for _, extra := range [][]string{{"--json"}, nil} {
+		out.Reset()
+		errBuf.Reset()
+		args := []string{
+			"wrap", "--session", "--gate-url", "https://203.0.113.55:9443", "--dry-run",
+		}
+		args = append(args, extra...)
+		args = append(args, "--", shPath, "-c", "echo "+previewSessionToken)
+		if err := run(context.Background(), args, &out, &errBuf); err != nil {
+			t.Fatalf("wrap --session --dry-run with cmdArgs (%v) err: %v", extra, err)
+		}
+		if strings.Contains(out.String(), previewSessionToken) {
+			t.Fatalf("dry-run output (%v) leaked preview token via cmdArgs:\n%s", extra, out.String())
+		}
+	}
+
+	// Invalid local args must fail before minting a live session on boled.
+	mu.Lock()
+	createsBefore = len(createReqs)
+	mu.Unlock()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"policy", []string{"--policy", filepath.Join(t.TempDir(), "missing-policy.json")}},
+		{"agent-token-file", []string{"--agent-token-file", filepath.Join(t.TempDir(), "missing-token")}},
+		{"placeholder", []string{"--placeholder", "NO_EQUALS"}},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		args := append([]string{
+			"wrap", "--session", "--remote", srvURL, "--ca-cert", caPath, "--token", "wrap-admin",
+		}, tc.args...)
+		args = append(args, "--", shPath, "-c", "true")
+		if err := run(context.Background(), args, &out, &errBuf); err == nil {
+			t.Fatalf("expected invalid %s to fail closed", tc.name)
+		}
+		mu.Lock()
+		if len(createReqs) != createsBefore {
+			mu.Unlock()
+			t.Fatalf("invalid %s must not mint a session (calls %d -> %d)", tc.name, createsBefore, len(createReqs))
+		}
+		mu.Unlock()
 	}
 
 	// --session without --remote fails closed.

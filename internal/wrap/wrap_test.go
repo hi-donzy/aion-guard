@@ -418,6 +418,34 @@ func TestValidateSessionTokenRejectsUnsafeValues(t *testing.T) {
 	}
 }
 
+func TestBuildEnvSessionRejectsGateURLQueryFragmentAndNonRootPath(t *testing.T) {
+	invalidURLs := []string{
+		"https://203.0.113.20:9443?a=1",
+		"https://203.0.113.20:9443/#frag",
+		"https://203.0.113.20:9443/prefix",
+		"https://203.0.113.20:9443/prefix/",
+	}
+	for _, u := range invalidURLs {
+		if _, _, _, err := wrap.BuildEnv(nil, wrap.Options{
+			GateURL:      u,
+			SessionToken: "good-token",
+		}); err == nil {
+			t.Fatalf("expected session-scoped BuildEnv to reject gate URL %q", u)
+		}
+	}
+	// Query/fragment are rejected even without an ephemeral session token.
+	for _, u := range []string{
+		"https://203.0.113.20:9443?a=1",
+		"https://203.0.113.20:9443#frag",
+		"http://127.0.0.1:18080#",
+		"http://127.0.0.1:18080?",
+	} {
+		if _, _, _, err := wrap.BuildEnv(nil, wrap.Options{GateURL: u}); err == nil {
+			t.Fatalf("expected ValidateGateURL to reject %q", u)
+		}
+	}
+}
+
 func TestBuildEnvWithoutSessionTokenUnchanged(t *testing.T) {
 	baseEnv := []string{
 		"PATH=/usr/bin",
