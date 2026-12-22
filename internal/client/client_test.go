@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -980,6 +981,184 @@ func TestDiffAndDiscardEndpoints(t *testing.T) {
 	}
 	if _, err := cli.Discard(ctx, client.DiscardRequest{RepoDir: "/srv/repo", BranchID: " "}); err == nil {
 		t.Fatal("expected empty branch_id to fail")
+	}
+}
+
+func TestGateSessionEndpoints(t *testing.T) {
+	caPEM, srvCert := generateTestCAAndServerCert(t)
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var createCalls, revokeCalls int
+	var gotRevokeMethod, gotRevokeQuery, gotRevokeBody string
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer session-admin" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+			return
+		}
+		switch r.URL.Path {
+		case "/v2/gate/sessions":
+			switch r.Method {
+			case http.MethodPost:
+				createCalls++
+				var req client.GateSessionRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode create request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch req.SessionID {
+				case "missing-token":
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"session_id":"missing-token","token":"","repo_dir":"/srv/repo","expires_at":"2026-12-22T00:05:00Z","ttl_seconds":300,"taint_watermark":0}`))
+				case "conflict":
+					w.WriteHeader(http.StatusConflict)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "session already exists"})
+				case "rate-limited":
+					w.WriteHeader(http.StatusTooManyRequests)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many sessions"})
+				default:
+					if req.RepoDir != "/srv/repo" || req.TTLSeconds != 300 {
+						t.Errorf("unexpected create request: %+v", req)
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{
+						"session_id": "wrap-1",
+						"token": "eph_secret_tok_123",
+						"repo_dir": "/srv/repo",
+						"gate_url": "https://127.0.0.1:9443",
+						"expires_at": "2026-12-22T00:05:00Z",
+						"ttl_seconds": 300,
+						"taint_watermark": 2
+					}`))
+				}
+			case http.MethodDelete:
+				revokeCalls++
+				gotRevokeMethod = r.Method
+				gotRevokeQuery = r.URL.RawQuery
+				body, _ := io.ReadAll(r.Body)
+				gotRevokeBody = strings.TrimSpace(string(body))
+				if r.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("expected application/json Content-Type, got %q", r.Header.Get("Content-Type"))
+				}
+				var req client.RevokeGateSessionRequest
+				if err := json.Unmarshal(body, &req); err != nil {
+					t.Errorf("decode revoke request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if req.Token == "forbidden-tok" {
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "session owner mismatch"})
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"revoked","revoked":true}`))
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{srvCert},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{
+		Remote:     srv.URL,
+		CACertPath: caPath,
+		Token:      "session-admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// 201 success with full raw wire contract.
+	rec, err := cli.CreateGateSession(ctx, client.GateSessionRequest{
+		RepoDir:    "  /srv/repo  ",
+		SessionID:  "  wrap-1  ",
+		TTLSeconds: 300,
+	})
+	if err != nil {
+		t.Fatalf("CreateGateSession err = %v", err)
+	}
+	if rec.SessionID != "wrap-1" || rec.Token != "eph_secret_tok_123" || rec.RepoDir != "/srv/repo" ||
+		rec.GateURL != "https://127.0.0.1:9443" || rec.ExpiresAt != "2026-12-22T00:05:00Z" ||
+		rec.TTLSeconds != 300 || rec.TaintWatermark != 2 {
+		t.Fatalf("unexpected receipt: %+v", rec)
+	}
+
+	// Empty token in 201 receipt fails closed.
+	if _, err := cli.CreateGateSession(ctx, client.GateSessionRequest{SessionID: "missing-token"}); err == nil || !strings.Contains(err.Error(), "token") {
+		t.Fatalf("expected empty token receipt to fail closed, got %v", err)
+	}
+
+	// Negative TTL fails before any network call.
+	before := createCalls
+	if _, err := cli.CreateGateSession(ctx, client.GateSessionRequest{TTLSeconds: -1}); err == nil {
+		t.Fatal("expected negative TTL to fail closed")
+	}
+	if createCalls != before {
+		t.Fatalf("negative TTL must not call server (calls %d -> %d)", before, createCalls)
+	}
+
+	// 409 and 429 error propagation.
+	for _, tc := range []struct {
+		sid    string
+		status int
+		msg    string
+	}{
+		{"conflict", http.StatusConflict, "session already exists"},
+		{"rate-limited", http.StatusTooManyRequests, "too many sessions"},
+	} {
+		_, err := cli.CreateGateSession(ctx, client.GateSessionRequest{SessionID: tc.sid})
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.Message != tc.msg {
+			t.Fatalf("CreateGateSession(%s) err = %v, want HTTP %d %q", tc.sid, err, tc.status, tc.msg)
+		}
+	}
+
+	// DELETE success with JSON body and empty query string.
+	rev, err := cli.RevokeGateSession(ctx, "  eph_secret_tok_123  ")
+	if err != nil {
+		t.Fatalf("RevokeGateSession err = %v", err)
+	}
+	if rev.Status != "revoked" || !rev.Revoked {
+		t.Fatalf("unexpected revoke response: %+v", rev)
+	}
+	if gotRevokeMethod != http.MethodDelete {
+		t.Fatalf("revoke method = %q, want DELETE", gotRevokeMethod)
+	}
+	if gotRevokeQuery != "" {
+		t.Fatalf("revoke URL query must be empty, got %q", gotRevokeQuery)
+	}
+	if gotRevokeBody != `{"token":"eph_secret_tok_123"}` {
+		t.Fatalf("revoke body = %q", gotRevokeBody)
+	}
+
+	// Empty token fails before any network call.
+	beforeRevokes := revokeCalls
+	if _, err := cli.RevokeGateSession(ctx, "   "); err == nil {
+		t.Fatal("expected empty token to fail closed")
+	}
+	if revokeCalls != beforeRevokes {
+		t.Fatal("empty token must not call server")
+	}
+
+	// 403 error propagation.
+	_, err = cli.RevokeGateSession(ctx, "forbidden-tok")
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden || apiErr.Message != "session owner mismatch" {
+		t.Fatalf("RevokeGateSession(403) err = %v", err)
 	}
 }
 

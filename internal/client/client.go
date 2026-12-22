@@ -433,6 +433,39 @@ func (c *Client) Discard(ctx context.Context, req DiscardRequest) (*DiscardRespo
 	return &out, nil
 }
 
+// CreateGateSession sends POST /v2/gate/sessions to mint an ephemeral Gate proxy session.
+func (c *Client) CreateGateSession(ctx context.Context, req GateSessionRequest) (*GateSessionReceipt, error) {
+	req.RepoDir = strings.TrimSpace(req.RepoDir)
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	if req.TTLSeconds < 0 {
+		return nil, errors.New("client: gate session ttl_seconds must be >= 0")
+	}
+	var out GateSessionReceipt
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/sessions", req, &out); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out.SessionID) == "" {
+		return nil, errors.New("client: gate session receipt missing session_id")
+	}
+	if strings.TrimSpace(out.Token) == "" {
+		return nil, errors.New("client: gate session receipt missing token")
+	}
+	return &out, nil
+}
+
+// RevokeGateSession sends DELETE /v2/gate/sessions with the token in the JSON body (never in the URL).
+func (c *Client) RevokeGateSession(ctx context.Context, token string) (*RevokeGateSessionResponse, error) {
+	cleanToken := strings.TrimSpace(token)
+	if cleanToken == "" {
+		return nil, errors.New("client: gate session token is required")
+	}
+	var out RevokeGateSessionResponse
+	if err := c.doJSON(ctx, http.MethodDelete, "/v2/gate/sessions", RevokeGateSessionRequest{Token: cleanToken}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // VerifyDiffDigest recomputes boled's canonical diff digest over the returned file entries.
 // It fails closed on a nil response, an empty digest, an empty or duplicate normalized path,
 // or any mismatch against diff_digest.

@@ -349,6 +349,35 @@ type DiscardResponse struct {
 	BranchID string `json:"branch_id"`
 }
 
+// GateSessionRequest is the payload for POST /v2/gate/sessions.
+type GateSessionRequest struct {
+	RepoDir    string `json:"repo_dir,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+// GateSessionReceipt mirrors POST /v2/gate/sessions from boled.
+type GateSessionReceipt struct {
+	SessionID      string `json:"session_id"`
+	Token          string `json:"token"`
+	RepoDir        string `json:"repo_dir"`
+	GateURL        string `json:"gate_url,omitempty"`
+	ExpiresAt      string `json:"expires_at"`
+	TTLSeconds     int    `json:"ttl_seconds"`
+	TaintWatermark int    `json:"taint_watermark"`
+}
+
+// RevokeGateSessionRequest is the payload for DELETE /v2/gate/sessions.
+type RevokeGateSessionRequest struct {
+	Token string `json:"token"`
+}
+
+// RevokeGateSessionResponse mirrors DELETE /v2/gate/sessions from boled.
+type RevokeGateSessionResponse struct {
+	Status  string `json:"status"`
+	Revoked bool   `json:"revoked"`
+}
+
 // APIError represents a non-2xx HTTP response from boled.
 type APIError struct {
 	StatusCode int
