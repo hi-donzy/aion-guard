@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -522,6 +523,249 @@ func TestCLIWrapDryRunAndExec(t *testing.T) {
 	}
 	if out.String() != "ok" {
 		t.Fatalf("expected subprocess stdout ok, got %q", out.String())
+	}
+}
+
+func TestCLIWrapSessionLifecycle(t *testing.T) {
+	t.Setenv("BOLE_REMOTE", "")
+	t.Setenv("BOLE_GATE_URL", "")
+	t.Setenv("BOLE_REPO_DIR", "")
+
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+
+	type revokeRecord struct {
+		method string
+		query  string
+		body   string
+	}
+	var mu sync.Mutex
+	var createReqs []client.GateSessionRequest
+	var revokeReqs []revokeRecord
+	tokenSeq := 0
+
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer wrap-admin" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{
+				GateURL: "https://203.0.113.77:9443",
+			})
+		case r.URL.Path == "/v2/gate/sessions" && r.Method == http.MethodPost:
+			var req client.GateSessionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode create request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			createReqs = append(createReqs, req)
+			tokenSeq++
+			tok := "eph_live_tok_" + strconv.Itoa(tokenSeq)
+			sid := req.SessionID
+			if sid == "" {
+				sid = "wrap-auto-" + strconv.Itoa(tokenSeq)
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(client.GateSessionReceipt{
+				SessionID:      sid,
+				Token:          tok,
+				RepoDir:        req.RepoDir,
+				GateURL:        "https://203.0.113.77:9443",
+				ExpiresAt:      "2026-12-22T01:00:00Z",
+				TTLSeconds:     300,
+				TaintWatermark: 1,
+			})
+		case r.URL.Path == "/v2/gate/sessions" && r.Method == http.MethodDelete:
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			revokeReqs = append(revokeReqs, revokeRecord{
+				method: r.Method,
+				query:  r.URL.RawQuery,
+				body:   strings.TrimSpace(string(body)),
+			})
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"revoked","revoked":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	// Live run, exit 0: POST before child, child sees scoped proxy/base env, DELETE on exit.
+	var out, errBuf bytes.Buffer
+	err = run(context.Background(), []string{
+		"wrap",
+		"--session",
+		"--remote", srvURL,
+		"--ca-cert", caPath,
+		"--token", "wrap-admin",
+		"--repo", "/srv/repo",
+		"--session-id", "wrap-live-0",
+		"--session-ttl", "300",
+		"--", shPath, "-c", `printf "%s|%s|%s|%s|%s|%s" "$HTTP_PROXY" "$HTTPS_PROXY" "$BOLE_GATE" "$BOLE_SESSION_ID" "$BOLE_BOX_ID" "$OPENAI_BASE_URL"`,
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --session err: %v (stderr: %s)", err, errBuf.String())
+	}
+	const tok1 = "eph_live_tok_1"
+	wantOut := "https://bole:" + tok1 + "@203.0.113.77:9443|https://bole:" + tok1 + "@203.0.113.77:9443|" +
+		"https://203.0.113.77:9443/box/" + tok1 + "|wrap-live-0|wrap-live-0|" +
+		"https://203.0.113.77:9443/box/" + tok1 + "/https/api.openai.com/v1"
+	if out.String() != wantOut {
+		t.Fatalf("unexpected child env:\n got: %q\nwant: %q", out.String(), wantOut)
+	}
+
+	mu.Lock()
+	if len(createReqs) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 create call, got %d", len(createReqs))
+	}
+	gotCreate := createReqs[0]
+	if gotCreate.RepoDir != "/srv/repo" || gotCreate.SessionID != "wrap-live-0" || gotCreate.TTLSeconds != 300 {
+		mu.Unlock()
+		t.Fatalf("unexpected create request: %+v", gotCreate)
+	}
+	if len(revokeReqs) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 revoke call after exit 0, got %d", len(revokeReqs))
+	}
+	gotRevoke := revokeReqs[0]
+	mu.Unlock()
+	if gotRevoke.method != http.MethodDelete || gotRevoke.query != "" || gotRevoke.body != `{"token":"`+tok1+`"}` {
+		t.Fatalf("unexpected revoke request: %+v", gotRevoke)
+	}
+
+	// Live run, non-zero child exit: DELETE must still run and exit code propagates.
+	out.Reset()
+	errBuf.Reset()
+	err = run(context.Background(), []string{
+		"wrap",
+		"--session",
+		"--remote", srvURL,
+		"--ca-cert", caPath,
+		"--token", "wrap-admin",
+		"--session-id", "wrap-live-fail",
+		"--", shPath, "-c", "exit 9",
+	}, &out, &errBuf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 9 {
+		t.Fatalf("expected exitCodeError(9), got %v", err)
+	}
+	mu.Lock()
+	if len(revokeReqs) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected revoke call after non-zero exit, got %d", len(revokeReqs))
+	}
+	gotRevoke2 := revokeReqs[1]
+	mu.Unlock()
+	if gotRevoke2.method != http.MethodDelete || gotRevoke2.query != "" || gotRevoke2.body != `{"token":"eph_live_tok_2"}` {
+		t.Fatalf("unexpected second revoke request: %+v", gotRevoke2)
+	}
+
+	// Dry-run with --session: zero POST calls, token redacted everywhere (JSON).
+	mu.Lock()
+	createsBefore := len(createReqs)
+	mu.Unlock()
+	out.Reset()
+	errBuf.Reset()
+	err = run(context.Background(), []string{
+		"wrap", "--session", "--session-id", "dry-sess",
+		"--gate-url", "https://203.0.113.55:9443", "--dry-run", "--json",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --session --dry-run --json err: %v", err)
+	}
+	if strings.Contains(out.String(), previewSessionToken) {
+		t.Fatal("dry-run JSON leaked preview session token")
+	}
+	var dryOut wrapDryRunOutput
+	if err := json.Unmarshal(out.Bytes(), &dryOut); err != nil {
+		t.Fatalf("decode dry-run json: %v", err)
+	}
+	if dryOut.GateURL != "https://203.0.113.55:9443/box/[REDACTED]" {
+		t.Fatalf("unexpected dry-run GateURL: %q", dryOut.GateURL)
+	}
+	if dryOut.Injected["HTTP_PROXY"] != "https://bole:[REDACTED]@203.0.113.55:9443" ||
+		dryOut.Injected["HTTPS_PROXY"] != "https://bole:[REDACTED]@203.0.113.55:9443" ||
+		dryOut.Injected["http_proxy"] != "https://bole:[REDACTED]@203.0.113.55:9443" ||
+		dryOut.Injected["https_proxy"] != "https://bole:[REDACTED]@203.0.113.55:9443" ||
+		dryOut.Injected["BOLE_GATE"] != "https://203.0.113.55:9443/box/[REDACTED]" ||
+		dryOut.Injected["ANTHROPIC_BASE_URL"] != "https://203.0.113.55:9443/box/[REDACTED]/https/api.anthropic.com" ||
+		dryOut.Injected["OPENROUTER_BASE_URL"] != "https://203.0.113.55:9443/box/[REDACTED]/https/openrouter.ai/api/v1" {
+		t.Fatalf("dry-run injected env not redacted: %+v", dryOut.Injected)
+	}
+	if dryOut.Injected["BOLE_SESSION_ID"] != "dry-sess" || dryOut.Injected["BOLE_BOX_ID"] != "dry-sess" {
+		t.Fatalf("unexpected dry-run session IDs: %+v", dryOut.Injected)
+	}
+
+	// Dry-run with --session-ttl only (implies --session), remote discovery via architecture, zero POST.
+	out.Reset()
+	errBuf.Reset()
+	err = run(context.Background(), []string{
+		"wrap", "--session-ttl", "60",
+		"--remote", srvURL, "--ca-cert", caPath, "--token", "wrap-admin",
+		"--dry-run", "--json",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --session-ttl --dry-run err: %v", err)
+	}
+	if strings.Contains(out.String(), previewSessionToken) {
+		t.Fatal("dry-run (architecture discovery) leaked preview session token")
+	}
+	dryOut = wrapDryRunOutput{}
+	if err := json.Unmarshal(out.Bytes(), &dryOut); err != nil {
+		t.Fatalf("decode dry-run json: %v", err)
+	}
+	if dryOut.GateURL != "https://203.0.113.77:9443/box/[REDACTED]" || dryOut.Injected["BOLE_BOX_ID"] != "wrap-preview" {
+		t.Fatalf("unexpected dry-run output: %+v", dryOut)
+	}
+	mu.Lock()
+	if len(createReqs) != createsBefore {
+		mu.Unlock()
+		t.Fatalf("dry-run must not call POST /v2/gate/sessions (calls %d -> %d)", createsBefore, len(createReqs))
+	}
+	mu.Unlock()
+
+	// Human dry-run with --session: token redacted, sorted injected lines.
+	out.Reset()
+	err = run(context.Background(), []string{
+		"wrap", "--session", "--gate-url", "https://203.0.113.55:9443", "--dry-run",
+	}, &out, &errBuf)
+	if err != nil {
+		t.Fatalf("wrap --session --dry-run human err: %v", err)
+	}
+	if strings.Contains(out.String(), previewSessionToken) {
+		t.Fatal("human dry-run leaked preview session token")
+	}
+	if !strings.Contains(out.String(), "Gate URL: https://203.0.113.55:9443/box/[REDACTED]") ||
+		!strings.Contains(out.String(), "  BOLE_BOX_ID=wrap-preview") {
+		t.Fatalf("unexpected human dry-run output:\n%s", out.String())
+	}
+
+	// --session without --remote fails closed.
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), []string{
+		"wrap", "--session", "--gate-url", "http://127.0.0.1:9443", "--", shPath, "-c", "true",
+	}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "--session requires --remote") {
+		t.Fatalf("expected --session without --remote to fail closed, got %v", err)
+	}
+
+	// Invalid --session-ttl fails closed.
+	for _, ttl := range []string{"-1", "90000"} {
+		out.Reset()
+		if err := run(context.Background(), []string{
+			"wrap", "--session", "--session-ttl", ttl, "--gate-url", "http://127.0.0.1:9443", "--dry-run",
+		}, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "--session-ttl") {
+			t.Fatalf("expected --session-ttl %s to fail closed, got %v", ttl, err)
+		}
 	}
 }
 

@@ -150,7 +150,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  doctor               Run fast preflight diagnostics for TLS, auth role, rings, Gate proxy, connectors, and policy env")
 	fmt.Fprintln(w, "  policy check <path>  Validate a boled policy JSON file offline and optionally simulate a host")
 	fmt.Fprintln(w, "  events               Fetch or stream Gate proxy audit events")
-	fmt.Fprintln(w, "  wrap [flags] -- cmd  Run a subprocess with host credentials scrubbed and phantom keys injected")
+	fmt.Fprintln(w, "  wrap [flags] -- cmd  Run a subprocess with host credentials scrubbed and phantom keys injected (--session binds an ephemeral Gate proxy session)")
 	fmt.Fprintln(w, "  observe              Perform a provenance-tracked connector read via POST /v2/gate/observe")
 	fmt.Fprintln(w, "  stage                Stage an outbound connector action via POST /v2/gate/stage")
 	fmt.Fprintln(w, "  outbox               Inspect, cancel, or retry staged outbox actions")
@@ -526,6 +526,8 @@ type wrapDryRunOutput struct {
 	Command  []string          `json:"command,omitempty"`
 }
 
+const previewSessionToken = "preview_ephemeral_token"
+
 func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
 	gateURL := os.Getenv("BOLE_GATE_URL")
 	var policyPath string
@@ -534,6 +536,10 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 	var keepEnv stringSliceFlag
 	var placeholderArgs stringSliceFlag
 	var dryRun bool
+	var sessionFlag bool
+	var sessionID string
+	var sessionTTL int64
+	repoDir := os.Getenv("BOLE_REPO_DIR")
 
 	fs := flag.NewFlagSet("wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -545,6 +551,10 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 	fs.Var(&keepEnv, "keep-env", "environment variable name to preserve from host (repeatable)")
 	fs.Var(&placeholderArgs, "placeholder", "explicit phantom override KEY=VALUE (repeatable)")
 	fs.BoolVar(&dryRun, "dry-run", false, "print scrubbed/injected environment summary without executing command")
+	fs.BoolVar(&sessionFlag, "session", false, "mint an ephemeral per-subprocess Gate proxy session and revoke it on exit")
+	fs.StringVar(&sessionID, "session-id", "", "optional explicit Gate session ID (implies --session)")
+	fs.Int64Var(&sessionTTL, "session-ttl", 0, "optional Gate session TTL in seconds (implies --session)")
+	fs.StringVar(&repoDir, "repo", repoDir, "optional repo_dir bound to the ephemeral Gate session (env: BOLE_REPO_DIR)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -552,12 +562,63 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		}
 		return err
 	}
+	if sessionTTL < 0 || sessionTTL > 86400 {
+		return errors.New("wrap: --session-ttl must be between 0 and 86400 seconds")
+	}
+	useSession := sessionFlag || sessionID != "" || sessionTTL != 0
 
 	cmdArgs := fs.Args()
 	if !dryRun && len(cmdArgs) == 0 {
 		return errors.New("wrap: command is required after -- (unless --dry-run is set)")
 	}
 
+	var sessionToken string
+	var resolvedSessionID string
+	var receiptGateURL string
+
+	if useSession && !dryRun {
+		if strings.TrimSpace(cfg.remote) == "" {
+			return errors.New("wrap: --session requires --remote (or BOLE_REMOTE)")
+		}
+		cli, err := cfg.newClient()
+		if err != nil {
+			return fmt.Errorf("wrap: create gate session: %w", err)
+		}
+		receipt, err := cli.CreateGateSession(ctx, client.GateSessionRequest{
+			RepoDir:    strings.TrimSpace(repoDir),
+			SessionID:  strings.TrimSpace(sessionID),
+			TTLSeconds: sessionTTL,
+		})
+		if err != nil {
+			return fmt.Errorf("wrap: create gate session: %w", err)
+		}
+		defer func() {
+			revokeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, rerr := cli.RevokeGateSession(revokeCtx, receipt.Token); rerr != nil {
+				msg := rerr.Error()
+				if receipt.Token != "" {
+					msg = strings.ReplaceAll(msg, receipt.Token, "[REDACTED]")
+				}
+				fmt.Fprintf(stderr, "warning: failed to revoke gate session: %s\n", msg)
+			}
+		}()
+		sessionToken = receipt.Token
+		resolvedSessionID = receipt.SessionID
+		receiptGateURL = strings.TrimSpace(receipt.GateURL)
+	}
+
+	if useSession && dryRun {
+		sessionToken = previewSessionToken
+		resolvedSessionID = strings.TrimSpace(sessionID)
+		if resolvedSessionID == "" {
+			resolvedSessionID = "wrap-preview"
+		}
+	}
+
+	if strings.TrimSpace(gateURL) == "" && receiptGateURL != "" {
+		gateURL = receiptGateURL
+	}
 	if strings.TrimSpace(gateURL) == "" && strings.TrimSpace(cfg.remote) != "" {
 		cli, err := cfg.newClient()
 		if err != nil {
@@ -607,6 +668,8 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		GateURL:      gateURL,
 		Remote:       cfg.remote,
 		AgentToken:   resolvedAgentToken,
+		SessionID:    resolvedSessionID,
+		SessionToken: sessionToken,
 		Policy:       pf,
 		KeepEnv:      keepEnv,
 		Placeholders: placeholders,
@@ -620,16 +683,24 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 		if err != nil {
 			return err
 		}
+		redact := func(v string) string {
+			for _, secret := range []string{opts.SessionToken, previewSessionToken} {
+				if secret != "" {
+					v = strings.ReplaceAll(v, secret, "[REDACTED]")
+				}
+			}
+			return v
+		}
 		redactedInjected := make(map[string]string, len(injected))
 		for k, v := range injected {
 			if strings.EqualFold(k, "BOLE_TOKEN") {
 				redactedInjected[k] = "[REDACTED]"
 				continue
 			}
-			redactedInjected[k] = v
+			redactedInjected[k] = redact(v)
 		}
 		out := wrapDryRunOutput{
-			GateURL:  redactedInjected["BOLE_GATE"],
+			GateURL:  redact(redactedInjected["BOLE_GATE"]),
 			Stripped: stripped,
 			Injected: redactedInjected,
 			Command:  cmdArgs,

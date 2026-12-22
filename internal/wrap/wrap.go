@@ -42,6 +42,8 @@ var exactStripVars = map[string]bool{
 	"BOLE_TOKEN":            true,
 	"BOLE_ADMIN_TOKEN":      true,
 	"BOLE_AGENT_TOKEN":      true,
+	"BOLE_SESSION_ID":       true,
+	"BOLE_BOX_ID":           true,
 }
 
 var stripSuffixes = []string{
@@ -67,12 +69,45 @@ type Options struct {
 	GateURL      string
 	Remote       string
 	AgentToken   string
+	SessionID    string
+	SessionToken string
 	Policy       *policy.PolicyFile
 	KeepEnv      []string
 	Placeholders map[string]string
 	Stdin        io.Reader
 	Stdout       io.Writer
 	Stderr       io.Writer
+}
+
+// ValidateSessionToken rejects ephemeral Gate session tokens that are empty, too long,
+// or contain whitespace, control bytes, or URL/userinfo/path delimiters.
+func ValidateSessionToken(tok string) error {
+	if tok == "" {
+		return errors.New("wrap: gate session token is required")
+	}
+	if len(tok) > 256 {
+		return errors.New("wrap: gate session token exceeds 256 bytes")
+	}
+	for i := 0; i < len(tok); i++ {
+		b := tok[i]
+		if b <= 0x20 || b >= 0x7f {
+			return errors.New("wrap: gate session token contains whitespace or control characters")
+		}
+		if strings.IndexByte(`/\@?#%:`, b) >= 0 {
+			return fmt.Errorf("wrap: gate session token contains forbidden character %q", b)
+		}
+	}
+	return nil
+}
+
+func validateSessionID(id string) error {
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if b <= 0x20 || b >= 0x7f {
+			return errors.New("wrap: gate session ID contains whitespace or control characters")
+		}
+	}
+	return nil
 }
 
 // ValidateGateURL validates that gateURL is https:// or loopback http:// with a non-empty host.
@@ -137,6 +172,40 @@ func BuildEnv(baseEnv []string, opts Options) (env []string, stripped []string, 
 		"GEMINI_API_KEY":         defaultPhantomGemini,
 		"GOOGLE_API_KEY":         defaultPhantomGemini,
 		"OPENROUTER_API_KEY":     defaultPhantomOpenRouter,
+	}
+
+	if opts.SessionToken != "" {
+		tok := opts.SessionToken
+		if err := ValidateSessionToken(tok); err != nil {
+			return nil, nil, nil, err
+		}
+		u, err := url.Parse(gateURL)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("wrap: invalid gate URL: %w", err)
+		}
+		u.User = url.UserPassword("bole", tok)
+		proxyURL := u.String()
+		scopedBase := gateURL + "/box/" + tok
+
+		injected["HTTP_PROXY"] = proxyURL
+		injected["HTTPS_PROXY"] = proxyURL
+		injected["http_proxy"] = proxyURL
+		injected["https_proxy"] = proxyURL
+		injected["BOLE_GATE"] = scopedBase
+		injected["ANTHROPIC_BASE_URL"] = scopedBase + "/https/api.anthropic.com"
+		injected["OPENAI_BASE_URL"] = scopedBase + "/https/api.openai.com/v1"
+		injected["DEEPSEEK_BASE_URL"] = scopedBase + "/https/api.deepseek.com/v1"
+		injected["GEMINI_BASE_URL"] = scopedBase + "/https/generativelanguage.googleapis.com"
+		injected["GOOGLE_GEMINI_BASE_URL"] = scopedBase + "/https/generativelanguage.googleapis.com"
+		injected["OPENROUTER_BASE_URL"] = scopedBase + "/https/openrouter.ai/api/v1"
+
+		if sid := strings.TrimSpace(opts.SessionID); sid != "" {
+			if err := validateSessionID(sid); err != nil {
+				return nil, nil, nil, err
+			}
+			injected["BOLE_SESSION_ID"] = sid
+			injected["BOLE_BOX_ID"] = sid
+		}
 	}
 
 	if opts.Policy != nil {

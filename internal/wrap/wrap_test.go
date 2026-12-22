@@ -307,6 +307,144 @@ func TestBuildEnvPolicyHostMappingAndCustomEnvVar(t *testing.T) {
 	}
 }
 
+func TestBuildEnvSessionScopedProxyAndTaintBinding(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"BOLE_SESSION_ID=parent-session-must-strip",
+		"BOLE_BOX_ID=parent-box-must-strip",
+		"ANTHROPIC_API_KEY=real-ant-secret",
+	}
+
+	const tok = "eph_session_tok_ABC123"
+	env, stripped, injected, err := wrap.BuildEnv(baseEnv, wrap.Options{
+		GateURL:      "https://203.0.113.20:9443/",
+		SessionToken: tok,
+		SessionID:    "sess-42",
+	})
+	if err != nil {
+		t.Fatalf("BuildEnv: %v", err)
+	}
+	envMap := envToMap(env)
+
+	const gate = "https://203.0.113.20:9443"
+	wantProxy := "https://bole:" + tok + "@203.0.113.20:9443"
+	wantScoped := gate + "/box/" + tok
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if envMap[k] != wantProxy {
+			t.Fatalf("%s = %q, want %q", k, envMap[k], wantProxy)
+		}
+	}
+	if envMap["BOLE_GATE"] != wantScoped {
+		t.Fatalf("BOLE_GATE = %q, want %q", envMap["BOLE_GATE"], wantScoped)
+	}
+	wantBaseURLs := map[string]string{
+		"ANTHROPIC_BASE_URL":     wantScoped + "/https/api.anthropic.com",
+		"OPENAI_BASE_URL":        wantScoped + "/https/api.openai.com/v1",
+		"DEEPSEEK_BASE_URL":      wantScoped + "/https/api.deepseek.com/v1",
+		"GEMINI_BASE_URL":        wantScoped + "/https/generativelanguage.googleapis.com",
+		"GOOGLE_GEMINI_BASE_URL": wantScoped + "/https/generativelanguage.googleapis.com",
+		"OPENROUTER_BASE_URL":    wantScoped + "/https/openrouter.ai/api/v1",
+	}
+	for k, want := range wantBaseURLs {
+		if envMap[k] != want {
+			t.Fatalf("%s = %q, want %q", k, envMap[k], want)
+		}
+	}
+	if envMap["BOLE_SESSION_ID"] != "sess-42" || envMap["BOLE_BOX_ID"] != "sess-42" {
+		t.Fatalf("expected BOLE_SESSION_ID/BOLE_BOX_ID=sess-42, got %q/%q", envMap["BOLE_SESSION_ID"], envMap["BOLE_BOX_ID"])
+	}
+	if injected["BOLE_BOX_ID"] != "sess-42" {
+		t.Fatalf("injected BOLE_BOX_ID = %q", injected["BOLE_BOX_ID"])
+	}
+	strippedSet := map[string]bool{}
+	for _, k := range stripped {
+		strippedSet[k] = true
+	}
+	if !strippedSet["BOLE_SESSION_ID"] || !strippedSet["BOLE_BOX_ID"] {
+		t.Fatalf("expected parent BOLE_SESSION_ID/BOLE_BOX_ID stripped, got %v", stripped)
+	}
+	if strings.Contains(strings.Join(env, "\n"), "parent-session-must-strip") ||
+		strings.Contains(strings.Join(env, "\n"), "parent-box-must-strip") {
+		t.Fatal("stale parent session variables leaked into child env")
+	}
+	if envMap["ANTHROPIC_API_KEY"] != "PHANTOM_ANTHROPIC_KEY" {
+		t.Fatalf("ANTHROPIC_API_KEY = %q", envMap["ANTHROPIC_API_KEY"])
+	}
+}
+
+func TestValidateSessionTokenRejectsUnsafeValues(t *testing.T) {
+	valid := []string{"abc123", "eph_tok-A.9", "token~safe_1"}
+	for _, tok := range valid {
+		if err := wrap.ValidateSessionToken(tok); err != nil {
+			t.Fatalf("expected token %q valid, got %v", tok, err)
+		}
+	}
+	invalid := []string{
+		"",
+		strings.Repeat("a", 257),
+		"a@b",
+		"a/b",
+		`a\b`,
+		"a?b",
+		"a#b",
+		"a:b",
+		"a b",
+		"a\tb",
+		"a\nb",
+		"a\x7fb",
+		"a%b",
+	}
+	for _, tok := range invalid {
+		if err := wrap.ValidateSessionToken(tok); err == nil {
+			t.Fatalf("expected token %q to be rejected", tok)
+		}
+	}
+
+	// BuildEnv must fail closed for unsafe session tokens and session IDs.
+	for _, tok := range []string{"bad/token", "bad@token", "bad:token", "bad token", "bad?token", "bad#token"} {
+		if _, _, _, err := wrap.BuildEnv(nil, wrap.Options{
+			GateURL:      "http://127.0.0.1:9443",
+			SessionToken: tok,
+		}); err == nil {
+			t.Fatalf("BuildEnv accepted unsafe session token %q", tok)
+		}
+	}
+	if _, _, _, err := wrap.BuildEnv(nil, wrap.Options{
+		GateURL:      "http://127.0.0.1:9443",
+		SessionToken: "good-token",
+		SessionID:    "bad session id",
+	}); err == nil {
+		t.Fatal("BuildEnv accepted session ID with whitespace")
+	}
+}
+
+func TestBuildEnvWithoutSessionTokenUnchanged(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin",
+		"BOLE_SESSION_ID=parent-session",
+		"BOLE_BOX_ID=parent-box",
+	}
+	env, stripped, injected, err := wrap.BuildEnv(baseEnv, wrap.Options{
+		GateURL: "https://203.0.113.20:9443",
+	})
+	if err != nil {
+		t.Fatalf("BuildEnv: %v", err)
+	}
+	envMap := envToMap(env)
+	if envMap["HTTP_PROXY"] != "https://203.0.113.20:9443" || envMap["BOLE_GATE"] != "https://203.0.113.20:9443" {
+		t.Fatalf("expected unscoped gate URL without session token, got %+v", injected)
+	}
+	if _, exists := envMap["BOLE_SESSION_ID"]; exists {
+		t.Fatal("BOLE_SESSION_ID must not be injected without session")
+	}
+	if _, exists := envMap["BOLE_BOX_ID"]; exists {
+		t.Fatal("BOLE_BOX_ID must not be injected without session")
+	}
+	if len(stripped) != 2 {
+		t.Fatalf("expected stale parent session vars stripped, got %v", stripped)
+	}
+}
+
 func TestBuildEnvRejectsReservedPolicyEnvVar(t *testing.T) {
 	for _, reserved := range []string{
 		"HTTPS_PROXY",
