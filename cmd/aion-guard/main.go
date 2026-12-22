@@ -41,6 +41,7 @@ type globalConfig struct {
 	token     string
 	tokenFile string
 	jsonOut   bool
+	timeout   time.Duration
 }
 
 func defaultGlobalConfig() globalConfig {
@@ -58,6 +59,7 @@ func bindGlobalFlags(fs *flag.FlagSet, cfg *globalConfig) {
 	fs.StringVar(&cfg.token, "token", cfg.token, "bearer token (AdminToken or AgentToken; env: BOLE_TOKEN)")
 	fs.StringVar(&cfg.tokenFile, "token-file", cfg.tokenFile, "path to file containing bearer token (env: BOLE_TOKEN_FILE)")
 	fs.BoolVar(&cfg.jsonOut, "json", cfg.jsonOut, "emit JSON output")
+	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "HTTP request timeout (e.g. 10s)")
 }
 
 func (g globalConfig) newClient() (*client.Client, error) {
@@ -66,6 +68,7 @@ func (g globalConfig) newClient() (*client.Client, error) {
 		CACertPath: g.caCert,
 		Token:      g.token,
 		TokenFile:  g.tokenFile,
+		Timeout:    g.timeout,
 	})
 }
 
@@ -103,7 +106,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	rest := rootFS.Args()
 	if len(rest) == 0 {
 		printUsage(stderr)
-		return errors.New("subcommand is required (version, status, policy, events, wrap, observe, stage, outbox, approvals, ring)")
+		return errors.New("subcommand is required (version, status, doctor, policy, events, wrap, observe, stage, outbox, approvals, ring)")
 	}
 
 	switch rest[0] {
@@ -111,6 +114,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runVersion(cfg, rest[1:], stdout, stderr)
 	case "status":
 		return runStatus(ctx, cfg, rest[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(ctx, cfg, rest[1:], stdout, stderr)
 	case "policy":
 		return runPolicy(cfg, rest[1:], stdout, stderr)
 	case "events":
@@ -142,6 +147,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Commands:")
 	fmt.Fprintln(w, "  version              Print aion-guard version")
 	fmt.Fprintln(w, "  status               Query boled health, architecture, rings, approvals, connectors, and gate events")
+	fmt.Fprintln(w, "  doctor               Run fast preflight diagnostics for TLS, auth role, rings, Gate proxy, connectors, and policy env")
 	fmt.Fprintln(w, "  policy check <path>  Validate a boled policy JSON file offline and optionally simulate a host")
 	fmt.Fprintln(w, "  events               Fetch or stream Gate proxy audit events")
 	fmt.Fprintln(w, "  wrap [flags] -- cmd  Run a subprocess with host credentials scrubbed and phantom keys injected")
@@ -156,6 +162,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --ca-cert <path>     Exclusive CA PEM path for TLS 1.3 (BOLE_CA_CERT)")
 	fmt.Fprintln(w, "  --token <token>      Bearer token (BOLE_TOKEN)")
 	fmt.Fprintln(w, "  --token-file <path>  Bearer token file (BOLE_TOKEN_FILE)")
+	fmt.Fprintln(w, "  --timeout <dur>      HTTP request timeout (e.g. 10s)")
 	fmt.Fprintln(w, "  --json               Emit JSON output")
 }
 
