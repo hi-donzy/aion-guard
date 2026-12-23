@@ -109,7 +109,7 @@ func TestCLIVersion(t *testing.T) {
 	if err := run(context.Background(), []string{"version"}, &out, &errBuf); err != nil {
 		t.Fatalf("version err: %v", err)
 	}
-	if strings.TrimSpace(out.String()) != "aion-guard 0.1.0" {
+	if strings.TrimSpace(out.String()) != "aion-guard 0.1.1" {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 
@@ -121,7 +121,7 @@ func TestCLIVersion(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
 		t.Fatalf("decode version json: %v", err)
 	}
-	if payload["version"] != "0.1.0" {
+	if payload["version"] != "0.1.1" {
 		t.Fatalf("unexpected json version: %+v", payload)
 	}
 }

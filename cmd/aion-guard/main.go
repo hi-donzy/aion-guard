@@ -23,7 +23,7 @@ import (
 	"github.com/hi-donzy/aion-guard/internal/wrap"
 )
 
-const version = "0.1.0"
+const version = "0.1.1"
 
 type exitCodeError struct {
 	code int
