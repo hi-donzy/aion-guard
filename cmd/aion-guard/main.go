@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -151,8 +153,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  policy check <path>  Validate a boled policy JSON file offline and optionally simulate a host")
 	fmt.Fprintln(w, "  events               Fetch or stream Gate proxy audit events")
 	fmt.Fprintln(w, "  wrap [flags] -- cmd  Run a subprocess with host credentials scrubbed and phantom keys injected (--session binds an ephemeral Gate proxy session)")
-	fmt.Fprintln(w, "  observe              Perform a provenance-tracked connector read via POST /v2/gate/observe")
-	fmt.Fprintln(w, "  stage                Stage an outbound connector action via POST /v2/gate/stage")
+	fmt.Fprintln(w, "  observe              Perform a provenance-tracked connector read via POST /v2/gate/observe (github: pr-diff:owner/repo#42, pr:owner/repo#42, issue:owner/repo#42; webhook: https://...)")
+	fmt.Fprintln(w, "  stage                Stage an outbound connector action via POST /v2/gate/stage (github comment/status; webhook https://...; or --payload)")
 	fmt.Fprintln(w, "  outbox               Inspect, cancel, or retry staged outbox actions")
 	fmt.Fprintln(w, "  approvals            List, approve, or deny live egress approval holds")
 	fmt.Fprintln(w, "  ring                 Start local loopback Edge Ring Guard Console (127.0.0.1:49991)")
@@ -744,6 +746,35 @@ func runWrap(ctx context.Context, cfg globalConfig, args []string, stdout, stder
 	return nil
 }
 
+func printObserveUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: aion-guard observe --repo <dir> --box <id> --connector <name> --target <target>")
+	fmt.Fprintln(w, "  Connectors: git, ssh, email, github (pr-diff:owner/repo#42, pr:owner/repo#42, issue:owner/repo#42), webhook (https://...)")
+}
+
+func printStageUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: aion-guard stage --repo <dir> --box <id> --connector <name> --op <op> --target <target> (--payload <json> | --payload-file <path> | convenience flags)")
+	fmt.Fprintln(w, "  github comment: --target owner/repo#42 --body \"<comment text>\"")
+	fmt.Fprintln(w, "  github status:  --target owner/repo@<40-or-64-hex-sha> --state <success|failure|pending|error> [--context <ctx>] [--description <text>] [--target-url <https://...>]")
+	fmt.Fprintln(w, "  webhook:        --op <POST|PUT|PATCH|SEND> --target https://... --body '<json>' [--content-type <type>]")
+}
+
+var (
+	githubCommentTargetPattern = regexp.MustCompile(`^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$`)
+	githubStatusTargetPattern  = regexp.MustCompile(`^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@((?:[0-9a-fA-F]{40})|(?:[0-9a-fA-F]{64}))$`)
+	githubStatusStates         = map[string]bool{
+		"success": true,
+		"failure": true,
+		"pending": true,
+		"error":   true,
+	}
+	webhookStageMethods = map[string]bool{
+		"POST":  true,
+		"PUT":   true,
+		"PATCH": true,
+		"SEND":  true,
+	}
+)
+
 func runObserve(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
 	var repoDir, boxID, connector, target string
 
@@ -752,11 +783,12 @@ func runObserve(ctx context.Context, cfg globalConfig, args []string, stdout, st
 	bindGlobalFlags(fs, &cfg)
 	fs.StringVar(&repoDir, "repo", "", "repository directory")
 	fs.StringVar(&boxID, "box", "", "sandbox box ID")
-	fs.StringVar(&connector, "connector", "", "connector name (git, ssh, email)")
-	fs.StringVar(&target, "target", "", "connector target")
+	fs.StringVar(&connector, "connector", "", "connector name (git, ssh, email, github, webhook)")
+	fs.StringVar(&target, "target", "", "connector target (github: pr-diff:owner/repo#42, pr:owner/repo#42, issue:owner/repo#42; webhook: https://...)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printObserveUsage(stdout)
 			return nil
 		}
 		return err
@@ -789,22 +821,32 @@ func runObserve(ctx context.Context, cfg globalConfig, args []string, stdout, st
 }
 
 func runStage(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {
-	var repoDir, boxID, connector, op, target, slotKey, payloadRaw, payloadFile string
+	var (
+		repoDir, boxID, connector, op, target, slotKey, payloadRaw, payloadFile string
+		body, contentType, state, context, description, targetURL               string
+	)
 
 	fs := flag.NewFlagSet("stage", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	bindGlobalFlags(fs, &cfg)
 	fs.StringVar(&repoDir, "repo", "", "repository directory")
 	fs.StringVar(&boxID, "box", "", "sandbox box ID")
-	fs.StringVar(&connector, "connector", "", "connector name")
-	fs.StringVar(&op, "op", "", "connector operation")
-	fs.StringVar(&target, "target", "", "connector target")
+	fs.StringVar(&connector, "connector", "", "connector name (git, ssh, email, github, webhook)")
+	fs.StringVar(&op, "op", "", "connector operation (github: comment, status; webhook: HTTP method)")
+	fs.StringVar(&target, "target", "", "connector target (github comment: owner/repo#42; github status: owner/repo@<sha>; webhook: https://...)")
 	fs.StringVar(&slotKey, "slot", "", "optional idempotency slot key")
-	fs.StringVar(&payloadRaw, "payload", "", "inline JSON payload")
-	fs.StringVar(&payloadFile, "payload-file", "", "path to JSON payload file")
+	fs.StringVar(&payloadRaw, "payload", "", "inline JSON payload (mutually exclusive with convenience flags)")
+	fs.StringVar(&payloadFile, "payload-file", "", "path to JSON payload file (mutually exclusive with convenience flags)")
+	fs.StringVar(&body, "body", "", "github comment text or webhook JSON body (mutually exclusive with --payload/--payload-file)")
+	fs.StringVar(&contentType, "content-type", "", "optional webhook content_type value (requires webhook --body)")
+	fs.StringVar(&state, "state", "", "github commit status state: success, failure, pending, error")
+	fs.StringVar(&context, "context", "", "optional github commit status context")
+	fs.StringVar(&description, "description", "", "optional github commit status description")
+	fs.StringVar(&targetURL, "target-url", "", "optional github commit status target_url (strict https://)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printStageUsage(stdout)
 			return nil
 		}
 		return err
@@ -815,24 +857,72 @@ func runStage(ctx context.Context, cfg globalConfig, args []string, stdout, stde
 		return errors.New("stage: --repo, --box, --connector, --op, and --target are required")
 	}
 
-	hasInline := strings.TrimSpace(payloadRaw) != ""
-	hasFile := strings.TrimSpace(payloadFile) != ""
-	if hasInline == hasFile {
-		return errors.New("stage: exactly one of --payload or --payload-file is required")
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	convenienceFlagNames := []string{"body", "content-type", "state", "context", "description", "target-url"}
+	hasConvenience := false
+	for _, name := range convenienceFlagNames {
+		if setFlags[name] {
+			hasConvenience = true
+			break
+		}
+	}
+	payloadFlagSet := setFlags["payload"] || setFlags["payload-file"]
+	if hasConvenience && payloadFlagSet {
+		return errors.New("stage: convenience flags (--body, --content-type, --state, --context, --description, --target-url) cannot be combined with --payload or --payload-file")
 	}
 
 	var payloadBytes []byte
-	if hasInline {
-		payloadBytes = []byte(strings.TrimSpace(payloadRaw))
-	} else {
-		b, err := os.ReadFile(strings.TrimSpace(payloadFile))
+	if hasConvenience {
+		built, err := buildConvenienceStagePayload(stageConvenienceInput{
+			connector:   strings.TrimSpace(connector),
+			op:          strings.TrimSpace(op),
+			target:      strings.TrimSpace(target),
+			body:        body,
+			contentType: contentType,
+			state:       state,
+			context:     context,
+			description: description,
+			targetURL:   targetURL,
+			set:         setFlags,
+		})
 		if err != nil {
-			return fmt.Errorf("stage: read payload-file: %w", err)
+			return err
 		}
-		payloadBytes = b
-	}
-	if !json.Valid(payloadBytes) {
-		return errors.New("stage: payload must be valid JSON")
+		payloadBytes = built
+	} else {
+		hasInlineFlag := setFlags["payload"]
+		hasFileFlag := setFlags["payload-file"]
+		if hasInlineFlag && hasFileFlag {
+			return errors.New("stage: --payload and --payload-file are mutually exclusive")
+		}
+		if !hasInlineFlag && !hasFileFlag {
+			return errors.New("stage: exactly one of --payload or --payload-file is required")
+		}
+
+		if hasInlineFlag {
+			trimmed := strings.TrimSpace(payloadRaw)
+			if trimmed == "" {
+				return errors.New("stage: --payload must be valid JSON")
+			}
+			payloadBytes = []byte(trimmed)
+		} else {
+			path := strings.TrimSpace(payloadFile)
+			if path == "" {
+				return errors.New("stage: --payload-file must be a non-empty path")
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return fmt.Errorf("stage: read payload-file: %w", err)
+			}
+			payloadBytes = b
+		}
+		if !json.Valid(payloadBytes) {
+			return errors.New("stage: payload must be valid JSON")
+		}
 	}
 
 	cli, err := cfg.newClient()
@@ -857,6 +947,201 @@ func runStage(ctx context.Context, cfg globalConfig, args []string, stdout, stde
 	fmt.Fprintf(stdout, "Staged: id=%s seq=%d status=%s connector=%s op=%s target=%s idempotency=%s\n",
 		resp.ID, resp.Seq, resp.Status, resp.Connector, resp.Operation, resp.Target, resp.IdempotencyKey)
 	return nil
+}
+
+type stageConvenienceInput struct {
+	connector   string
+	op          string
+	target      string
+	body        string
+	contentType string
+	state       string
+	context     string
+	description string
+	targetURL   string
+	set         map[string]bool
+}
+
+func buildConvenienceStagePayload(in stageConvenienceInput) ([]byte, error) {
+	bodySet := in.set["body"]
+	contentTypeSet := in.set["content-type"]
+	stateSet := in.set["state"]
+	contextSet := in.set["context"]
+	descriptionSet := in.set["description"]
+	targetURLSet := in.set["target-url"]
+
+	if contentTypeSet && in.connector != "webhook" {
+		return nil, errors.New("stage: --content-type is valid only for --connector webhook")
+	}
+
+	if bodySet {
+		switch {
+		case in.connector == "github" && in.op == "comment":
+			if contentTypeSet || stateSet || contextSet || descriptionSet || targetURLSet {
+				return nil, errors.New("stage: --state, --context, --description, --target-url, and --content-type are not valid for github comment")
+			}
+			repo, err := parseGitHubCommentTarget(in.target)
+			if err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(in.body) == "" {
+				return nil, errors.New("stage: --body must be non-empty for github comment")
+			}
+			return json.Marshal(struct {
+				Repo string `json:"repo"`
+				Body string `json:"body"`
+			}{Repo: repo, Body: in.body})
+		case in.connector == "webhook":
+			if stateSet || contextSet || descriptionSet || targetURLSet {
+				return nil, errors.New("stage: --state, --context, --description, and --target-url are not valid for webhook")
+			}
+			if !webhookStageMethods[strings.ToUpper(strings.TrimSpace(in.op))] {
+				return nil, fmt.Errorf("stage: webhook --op must be one of POST, PUT, PATCH, SEND (got %q)", in.op)
+			}
+			if !isStrictHTTPSURL(in.target) {
+				return nil, errors.New("stage: webhook --target must be a strict https:// URL")
+			}
+			rawBody := strings.TrimSpace(in.body)
+			if rawBody == "" || rawBody == "null" || !json.Valid([]byte(rawBody)) {
+				return nil, errors.New("stage: --body must be valid non-null JSON for webhook")
+			}
+			ct := strings.TrimSpace(in.contentType)
+			if contentTypeSet && !validContentTypeValue(ct) {
+				return nil, errors.New("stage: --content-type must be a non-empty value without control characters")
+			}
+			return json.Marshal(struct {
+				URL         string          `json:"url"`
+				ContentType string          `json:"content_type,omitempty"`
+				Body        json.RawMessage `json:"body"`
+			}{URL: in.target, ContentType: ct, Body: json.RawMessage(rawBody)})
+		default:
+			return nil, fmt.Errorf("stage: --body requires --connector github --op comment or --connector webhook (got connector %q op %q)", in.connector, in.op)
+		}
+	}
+
+	if stateSet || contextSet || descriptionSet || targetURLSet {
+		if in.connector != "github" || in.op != "status" {
+			return nil, fmt.Errorf("stage: --state, --context, --description, and --target-url require --connector github --op status (got connector %q op %q)", in.connector, in.op)
+		}
+		if !stateSet {
+			return nil, errors.New("stage: --state is required for github status")
+		}
+		st := strings.TrimSpace(in.state)
+		if !githubStatusStates[st] {
+			return nil, errors.New("stage: --state must be one of success, failure, pending, error")
+		}
+		repo, err := parseGitHubStatusTarget(in.target)
+		if err != nil {
+			return nil, err
+		}
+		targetURL := ""
+		if targetURLSet {
+			if !isStrictHTTPSURL(in.targetURL) {
+				return nil, errors.New("stage: --target-url must be a strict https:// URL")
+			}
+			targetURL = in.targetURL
+		}
+		return json.Marshal(struct {
+			Repo        string `json:"repo"`
+			State       string `json:"state"`
+			Context     string `json:"context,omitempty"`
+			Description string `json:"description,omitempty"`
+			TargetURL   string `json:"target_url,omitempty"`
+		}{
+			Repo:        repo,
+			State:       st,
+			Context:     in.context,
+			Description: in.description,
+			TargetURL:   targetURL,
+		})
+	}
+
+	if contentTypeSet {
+		return nil, errors.New("stage: --content-type requires --connector webhook with --body")
+	}
+	return nil, errors.New("stage: convenience flags require --body or --state")
+}
+
+func parseGitHubCommentTarget(target string) (string, error) {
+	matches := githubCommentTargetPattern.FindStringSubmatch(target)
+	if matches == nil || !validGitHubRepoName(matches[1]) {
+		return "", errors.New("stage: github comment --target must match owner/repo#<positive-int>")
+	}
+	return matches[1], nil
+}
+
+func parseGitHubStatusTarget(target string) (string, error) {
+	matches := githubStatusTargetPattern.FindStringSubmatch(target)
+	if matches == nil || !validGitHubRepoName(matches[1]) {
+		return "", errors.New("stage: github status --target must match owner/repo@<40-or-64-hex-sha>")
+	}
+	return matches[1], nil
+}
+
+func validGitHubRepoName(repo string) bool {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" {
+		return false
+	}
+	if owner == "." || owner == ".." || name == "." || name == ".." {
+		return false
+	}
+	return true
+}
+
+func isStrictHTTPSURL(raw string) bool {
+	if raw == "" || raw != strings.TrimSpace(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == ' ' {
+			return false
+		}
+	}
+	if !strings.HasPrefix(raw, "https://") {
+		return false
+	}
+	if strings.Contains(raw, `\`) || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	for _, encoded := range []string{"%2e", "%2f", "%5c", "%25", "%00"} {
+		if strings.Contains(lower, encoded) {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "https" || u.Host == "" || u.Hostname() == "" {
+		return false
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if strings.Contains(u.Path, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validContentTypeValue(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	for i := 0; i < len(ct); i++ {
+		if ct[i] < 0x20 || ct[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func runOutbox(ctx context.Context, cfg globalConfig, args []string, stdout, stderr io.Writer) error {

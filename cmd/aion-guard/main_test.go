@@ -946,6 +946,227 @@ func TestCLIObserveStageOutbox(t *testing.T) {
 	}
 }
 
+func TestCLIStageGitHubAndWebhookConvenienceFlags(t *testing.T) {
+	const token = "stage-convenience-token"
+	var (
+		mu          sync.Mutex
+		stageCalls  int
+		lastReq     client.StageRequest
+		lastPayload []byte
+	)
+
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/gate/stage" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req client.StageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		stageCalls++
+		lastReq = req
+		lastPayload = append([]byte(nil), req.Payload...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(client.DraftResponse{
+			ID:        "act-1",
+			Seq:       1,
+			Connector: req.Connector,
+			Operation: req.Operation,
+			Target:    req.Target,
+			Status:    "draft",
+		})
+	}))
+
+	base := []string{"--remote", srvURL, "--ca-cert", caPath, "--token", token}
+	runStage := func(extra ...string) error {
+		var out, errBuf bytes.Buffer
+		args := append([]string{"stage", "--repo", "/srv/repo", "--box", "box-1"}, extra...)
+		args = append(args, base...)
+		return run(context.Background(), args, &out, &errBuf)
+	}
+	callCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return stageCalls
+	}
+	snapshot := func() (client.StageRequest, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastReq, string(lastPayload)
+	}
+
+	sha40 := strings.Repeat("a1b2c3d4", 5)
+	sha64 := strings.Repeat("0123456789abcdef", 4)
+
+	validCases := []struct {
+		name          string
+		args          []string
+		wantConnector string
+		wantOp        string
+		wantTarget    string
+		wantPayload   string
+	}{
+		{
+			name:          "github comment",
+			args:          []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM"},
+			wantConnector: "github",
+			wantOp:        "comment",
+			wantTarget:    "acme/widgets#42",
+			wantPayload:   `{"repo":"acme/widgets","body":"LGTM"}`,
+		},
+		{
+			name:          "github status 40 hex",
+			args:          []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--context", "aion-ci", "--description", "Verified"},
+			wantConnector: "github",
+			wantOp:        "status",
+			wantTarget:    "acme/widgets@" + sha40,
+			wantPayload:   `{"repo":"acme/widgets","state":"success","context":"aion-ci","description":"Verified"}`,
+		},
+		{
+			name:          "github status 64 hex with target url",
+			args:          []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha64, "--state", "pending", "--context", "aion-ci", "--description", "Running", "--target-url", "https://ci.example.com/builds/1"},
+			wantConnector: "github",
+			wantOp:        "status",
+			wantTarget:    "acme/widgets@" + sha64,
+			wantPayload:   `{"repo":"acme/widgets","state":"pending","context":"aion-ci","description":"Running","target_url":"https://ci.example.com/builds/1"}`,
+		},
+		{
+			name:          "webhook json body",
+			args:          []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`},
+			wantConnector: "webhook",
+			wantOp:        "POST",
+			wantTarget:    "https://hooks.example.com/v1/notify",
+			wantPayload:   `{"url":"https://hooks.example.com/v1/notify","body":{"ok":true}}`,
+		},
+		{
+			name:          "webhook json body with content type",
+			args:          []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`, "--content-type", "application/json"},
+			wantConnector: "webhook",
+			wantOp:        "POST",
+			wantTarget:    "https://hooks.example.com/v1/notify",
+			wantPayload:   `{"url":"https://hooks.example.com/v1/notify","content_type":"application/json","body":{"ok":true}}`,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := callCount()
+			if err := runStage(tc.args...); err != nil {
+				t.Fatalf("run stage: %v", err)
+			}
+			if got := callCount(); got != before+1 {
+				t.Fatalf("stage calls = %d, want %d", got, before+1)
+			}
+			req, payload := snapshot()
+			if req.RepoDir != "/srv/repo" || req.BoxID != "box-1" {
+				t.Fatalf("unexpected repo/box: %+v", req)
+			}
+			if req.Connector != tc.wantConnector || req.Operation != tc.wantOp || req.Target != tc.wantTarget {
+				t.Fatalf("unexpected stage request routing: %+v", req)
+			}
+			if payload != tc.wantPayload {
+				t.Fatalf("wire payload = %s, want %s", payload, tc.wantPayload)
+			}
+		})
+	}
+
+	payloadFile := filepath.Join(t.TempDir(), "payload.json")
+	if err := os.WriteFile(payloadFile, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidCases := []struct {
+		name string
+		args []string
+	}{
+		{"body with payload", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM", "--payload", "{}"}},
+		{"body with payload-file", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM", "--payload-file", payloadFile}},
+		{"empty body with payload", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "", "--payload", "{}"}},
+		{"payload with empty payload-file", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--payload", "{}", "--payload-file", ""}},
+		{"state with payload", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--payload", "{}"}},
+		{"comment target missing number", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets", "--body", "LGTM"}},
+		{"comment target zero number", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#0", "--body", "LGTM"}},
+		{"comment target negative number", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#-1", "--body", "LGTM"}},
+		{"comment target non-numeric number", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#abc", "--body", "LGTM"}},
+		{"comment target dot segment repo", []string{"--connector", "github", "--op", "comment", "--target", "../widgets#42", "--body", "LGTM"}},
+		{"comment empty body", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", ""}},
+		{"comment whitespace body", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "   "}},
+		{"comment state flag", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM", "--state", "success"}},
+		{"comment content-type flag", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM", "--content-type", "application/json"}},
+		{"status content-type flag", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--content-type", "application/json"}},
+		{"status short sha", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + strings.Repeat("a", 39), "--state", "success"}},
+		{"status non-hex sha", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + strings.Repeat("g", 40), "--state", "success"}},
+		{"status target missing at", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets", "--state", "success"}},
+		{"status missing state", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--context", "aion-ci"}},
+		{"status invalid state", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "queued"}},
+		{"status invalid target url", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--target-url", "http://ci.example.com/1"}},
+		{"status target url query", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--target-url", "https://ci.example.com/1?x=1"}},
+		{"status body flag", []string{"--connector", "github", "--op", "status", "--target", "acme/widgets@" + sha40, "--state", "success", "--body", "LGTM"}},
+		{"webhook http target", []string{"--connector", "webhook", "--op", "POST", "--target", "http://hooks.example.com/v1/notify", "--body", `{"ok":true}`}},
+		{"webhook target query", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify?x=1", "--body", `{"ok":true}`}},
+		{"webhook target userinfo", []string{"--connector", "webhook", "--op", "POST", "--target", "https://user:pass@hooks.example.com/v1/notify", "--body", `{"ok":true}`}},
+		{"webhook invalid json body", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", "{bad}"}},
+		{"webhook null body", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", "null"}},
+		{"webhook empty body", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", ""}},
+		{"webhook state flag", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`, "--state", "success"}},
+		{"webhook target-url flag", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`, "--target-url", "https://ci.example.com/1"}},
+		{"webhook content-type without body", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--content-type", "application/json"}},
+		{"webhook empty content-type", []string{"--connector", "webhook", "--op", "POST", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`, "--content-type", ""}},
+		{"webhook DELETE op", []string{"--connector", "webhook", "--op", "DELETE", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`}},
+		{"webhook GET op", []string{"--connector", "webhook", "--op", "GET", "--target", "https://hooks.example.com/v1/notify", "--body", `{"ok":true}`}},
+		{"unknown connector body", []string{"--connector", "git", "--op", "push", "--target", "github.com/acme/widgets", "--body", "x"}},
+		{"context with github comment", []string{"--connector", "github", "--op", "comment", "--target", "acme/widgets#42", "--body", "LGTM", "--context", "ci"}},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := callCount()
+			err := runStage(tc.args...)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if got := callCount(); got != before {
+				t.Fatalf("invalid %s made %d HTTP call(s), want 0", tc.name, got-before)
+			}
+			if !strings.Contains(err.Error(), "stage:") {
+				t.Fatalf("error %q should be prefixed with stage:", err.Error())
+			}
+		})
+	}
+}
+
+func TestCLIStageAndObserveHelp(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if err := run(context.Background(), []string{"observe", "--help"}, &out, &errBuf); err != nil {
+		t.Fatalf("observe --help: %v", err)
+	}
+	observeHelp := out.String()
+	for _, want := range []string{"github", "pr-diff:owner/repo#42", "pr:owner/repo#42", "issue:owner/repo#42", "webhook", "https://..."} {
+		if !strings.Contains(observeHelp, want) {
+			t.Fatalf("observe help missing %q:\n%s", want, observeHelp)
+		}
+	}
+
+	out.Reset()
+	if err := run(context.Background(), []string{"stage", "--help"}, &out, &errBuf); err != nil {
+		t.Fatalf("stage --help: %v", err)
+	}
+	stageHelp := out.String()
+	for _, want := range []string{"github comment", "github status", "webhook", "owner/repo#42", "success|failure|pending|error", "https://..."} {
+		if !strings.Contains(stageHelp, want) {
+			t.Fatalf("stage help missing %q:\n%s", want, stageHelp)
+		}
+	}
+}
+
 func TestCLIApprovalsRingAndProxyStagedOutbox(t *testing.T) {
 	const token = "cli-day3-token"
 	now := time.Now().UTC().Truncate(time.Second)
