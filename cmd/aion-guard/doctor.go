@@ -478,6 +478,13 @@ func extractPolicyEnvRefs(pf policy.PolicyFile) []string {
 		if pf.Connectors.Email != nil {
 			addValue(pf.Connectors.Email.Password)
 		}
+		if pf.Connectors.GitHub != nil {
+			addValue(pf.Connectors.GitHub.Token)
+		}
+		if pf.Connectors.Webhook != nil {
+			addValue(pf.Connectors.Webhook.Secret)
+			addValue(pf.Connectors.Webhook.AuthToken)
+		}
 	}
 
 	names := make([]string, 0, len(seen))

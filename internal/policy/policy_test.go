@@ -316,6 +316,170 @@ func TestConnectorValidation(t *testing.T) {
 	}
 }
 
+func TestValidateGitHubAndWebhookConnectors(t *testing.T) {
+	const (
+		ghToken     = "ghp_sentinel_github_token_never_echo"
+		whSecret    = "whsec_sentinel_webhook_secret_never_echo"
+		whAuthToken = "whauth_sentinel_webhook_auth_never_echo"
+	)
+	t.Setenv("GITHUB_TOKEN", ghToken)
+	t.Setenv("WEBHOOK_SECRET", whSecret)
+	t.Setenv("WEBHOOK_AUTH", whAuthToken)
+
+	path := writePolicyTemp(t, `{
+		"allowHosts": ["api.github.com"],
+		"inferenceHosts": ["api.anthropic.com"],
+		"secrets": [],
+		"connectors": {
+			"github": {
+				"api_base_url": "https://api.github.com/",
+				"allowed_repos": ["acme/widgets", "acme.tools/sub_repo-2"],
+				"token": "${GITHUB_TOKEN}",
+				"default_taint": 1,
+				"timeout_seconds": 15
+			},
+			"webhook": {
+				"allowed_url_prefixes": ["https://hooks.example.com/v1/", "https://events.example.org/ingest"],
+				"allowed_methods": ["GET", "POST", "PUT", "PATCH"],
+				"secret": "${WEBHOOK_SECRET}",
+				"auth_header": "X-Webhook-Token",
+				"auth_token": "env:WEBHOOK_AUTH",
+				"default_taint": 2,
+				"timeout_seconds": 10
+			}
+		}
+	}`)
+	pf, err := policy.LoadPolicyFile(path)
+	if err != nil {
+		t.Fatalf("LoadPolicyFile: %v", err)
+	}
+	if got := strings.Join(pf.ConnectorNames(), ","); got != "github,webhook" {
+		t.Fatalf("ConnectorNames() = %q, want github,webhook", got)
+	}
+	if err := pf.Validate(false); err != nil {
+		t.Fatalf("Validate(false): %v", err)
+	}
+	if err := pf.Validate(true); err != nil {
+		t.Fatalf("Validate(true): %v", err)
+	}
+
+	// Deterministic full ordering preserves existing connector order and appends new ones.
+	full := policy.PolicyFile{Connectors: &policy.PolicyConnectors{
+		Git:     &policy.PolicyGitConnector{},
+		SSH:     &policy.PolicySSHConnector{},
+		Email:   &policy.PolicyEmailConnector{},
+		GitHub:  &policy.PolicyGitHubConnector{},
+		Webhook: &policy.PolicyWebhookConnector{},
+	}}
+	if got := strings.Join(full.ConnectorNames(), ","); got != "git,ssh,email,github,webhook" {
+		t.Fatalf("ConnectorNames() full = %q, want git,ssh,email,github,webhook", got)
+	}
+
+	// Missing env references fail --check-env style validation (checkEnv=true)
+	// and never echo raw secret values.
+	for _, name := range []string{"GITHUB_TOKEN", "WEBHOOK_SECRET", "WEBHOOK_AUTH"} {
+		t.Run("missing "+name, func(t *testing.T) {
+			clone, err := policy.LoadPolicyFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(name, "")
+			if err := os.Unsetenv(name); err != nil {
+				t.Fatal(err)
+			}
+			err = clone.Validate(true)
+			if err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("expected missing %s error, got %v", name, err)
+			}
+			for _, secret := range []string{ghToken, whSecret, whAuthToken} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("validation error leaked secret %q: %v", secret, err)
+				}
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		mut  func(*policy.PolicyFile)
+	}{
+		{"github empty allowed_repos", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = nil }},
+		{"github repo missing slash", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = []string{"owneronly"} }},
+		{"github repo extra slash", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = []string{"a/b/c"} }},
+		{"github repo dot owner", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = []string{"../repo"} }},
+		{"github repo dot name", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = []string{"owner/.."} }},
+		{"github repo whitespace", func(p *policy.PolicyFile) { p.Connectors.GitHub.AllowedRepos = []string{"owner/repo "} }},
+		{"github api_base_url http", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "http://api.github.com" }},
+		{"github api_base_url userinfo", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://user:pass@api.github.com" }},
+		{"github api_base_url query", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/?x=1" }},
+		{"github api_base_url fragment", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/#frag" }},
+		{"github api_base_url dot segment", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/../v3" }},
+		{"github api_base_url double slash", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com//v3" }},
+		{"github api_base_url encoded dot", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/%2e%2e/v3" }},
+		{"github api_base_url encoded slash", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/v3%2fadmin" }},
+		{"github api_base_url encoded percent", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/%25" }},
+		{"github api_base_url control char", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com/\x00" }},
+		{"github api_base_url backslash", func(p *policy.PolicyFile) { p.Connectors.GitHub.APIBaseURL = "https://api.github.com\\v3" }},
+		{"github negative default_taint", func(p *policy.PolicyFile) { p.Connectors.GitHub.DefaultTaint = -1 }},
+		{"github negative timeout", func(p *policy.PolicyFile) { p.Connectors.GitHub.TimeoutSeconds = -1 }},
+		{"github invalid token ref", func(p *policy.PolicyFile) { p.Connectors.GitHub.Token = "${UNTERMINATED" }},
+		{"webhook empty allowed_url_prefixes", func(p *policy.PolicyFile) { p.Connectors.Webhook.AllowedURLPrefixes = nil }},
+		{"webhook prefix http", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"http://hooks.example.com"}
+		}},
+		{"webhook prefix userinfo", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"https://user:pass@hooks.example.com"}
+		}},
+		{"webhook prefix query", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"https://hooks.example.com?token=1"}
+		}},
+		{"webhook prefix dot segment", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"https://hooks.example.com/../x"}
+		}},
+		{"webhook prefix double slash", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"https://hooks.example.com//x"}
+		}},
+		{"webhook prefix encoded slash", func(p *policy.PolicyFile) {
+			p.Connectors.Webhook.AllowedURLPrefixes = []string{"https://hooks.example.com/%2f"}
+		}},
+		{"webhook invalid method DELETE", func(p *policy.PolicyFile) { p.Connectors.Webhook.AllowedMethods = []string{"DELETE"} }},
+		{"webhook invalid method lowercase", func(p *policy.PolicyFile) { p.Connectors.Webhook.AllowedMethods = []string{"post"} }},
+		{"webhook duplicate method", func(p *policy.PolicyFile) { p.Connectors.Webhook.AllowedMethods = []string{"POST", "POST"} }},
+		{"webhook auth_header without token", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthToken = "" }},
+		{"webhook auth_token without header", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "" }},
+		{"webhook invalid auth_header space", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "Bad Header" }},
+		{"webhook invalid auth_header newline", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "X-Bad\nHeader" }},
+		{"webhook forbidden header Host", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "Host" }},
+		{"webhook forbidden header Content-Length", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "content-length" }},
+		{"webhook forbidden header Transfer-Encoding", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "Transfer-Encoding" }},
+		{"webhook forbidden header Connection", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "Connection" }},
+		{"webhook forbidden header X-AionOS", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthHeader = "x-aionos-internal" }},
+		{"webhook negative default_taint", func(p *policy.PolicyFile) { p.Connectors.Webhook.DefaultTaint = -1 }},
+		{"webhook negative timeout", func(p *policy.PolicyFile) { p.Connectors.Webhook.TimeoutSeconds = -1 }},
+		{"webhook invalid secret ref", func(p *policy.PolicyFile) { p.Connectors.Webhook.Secret = "${UNTERMINATED" }},
+		{"webhook invalid auth_token ref", func(p *policy.PolicyFile) { p.Connectors.Webhook.AuthToken = "env:" }},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			clone, err := policy.LoadPolicyFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mut(&clone)
+			err = clone.Validate(false)
+			if err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+			for _, secret := range []string{ghToken, whSecret, whAuthToken} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("validation error leaked secret %q: %v", secret, err)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateEnvVarNameAndField(t *testing.T) {
 	validNames := []string{"GEMINI_API_KEY", "_PRIVATE", "a1", "OPENROUTER_API_KEY"}
 	for _, name := range validNames {

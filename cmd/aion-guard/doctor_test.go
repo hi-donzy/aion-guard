@@ -423,6 +423,150 @@ func TestSanitizeDoctorTextApostropheInURL(t *testing.T) {
 	}
 }
 
+func TestCLIDoctorPolicyEnvGitHubWebhook(t *testing.T) {
+	const (
+		ghVal     = "sentinel-gh-token-never-print-111"
+		secretVal = "sentinel-webhook-secret-never-print-222"
+		authVal   = "sentinel-webhook-auth-never-print-333"
+	)
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy-github-webhook.json")
+	if err := os.WriteFile(policyPath, []byte(`{
+		"allowHosts": ["api.github.com"],
+		"inferenceHosts": ["api.anthropic.com"],
+		"secrets": [],
+		"connectors": {
+			"github": {
+				"allowed_repos": ["acme/widgets"],
+				"token": "${GITHUB_TOKEN}"
+			},
+			"webhook": {
+				"allowed_url_prefixes": ["https://hooks.example.com/v1/"],
+				"allowed_methods": ["POST"],
+				"secret": "${WEBHOOK_SECRET}",
+				"auth_header": "X-Webhook-Token",
+				"auth_token": "env:WEBHOOK_AUTH"
+			}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing variable is reported by name only, never by value.
+	missingCheck := checkPolicyEnv(policyPath, func(name string) (string, bool) {
+		switch name {
+		case "GITHUB_TOKEN":
+			return ghVal, true
+		case "WEBHOOK_SECRET":
+			return secretVal, true
+		default:
+			return "", false
+		}
+	})
+	if missingCheck.Status != doctorStatusFail || !strings.Contains(missingCheck.Detail, "WEBHOOK_AUTH") {
+		t.Fatalf("expected missing WEBHOOK_AUTH failure, got %+v", missingCheck)
+	}
+	if strings.Contains(missingCheck.Detail, "GITHUB_TOKEN") || strings.Contains(missingCheck.Detail, "WEBHOOK_SECRET") {
+		t.Fatalf("missing check should list only missing variables: %+v", missingCheck)
+	}
+	for _, secret := range []string{ghVal, secretVal, authVal} {
+		if strings.Contains(missingCheck.Detail, secret) {
+			t.Fatalf("policy_env detail leaked secret %q: %+v", secret, missingCheck)
+		}
+	}
+
+	// All three references present -> pass without echoing values.
+	passCheck := checkPolicyEnv(policyPath, func(name string) (string, bool) {
+		switch name {
+		case "GITHUB_TOKEN":
+			return ghVal, true
+		case "WEBHOOK_SECRET":
+			return secretVal, true
+		case "WEBHOOK_AUTH":
+			return authVal, true
+		default:
+			return "", false
+		}
+	})
+	if passCheck.Status != doctorStatusPass || !strings.Contains(passCheck.Detail, "3 referenced") {
+		t.Fatalf("expected policy_env pass with 3 refs, got %+v", passCheck)
+	}
+	for _, secret := range []string{ghVal, secretVal, authVal} {
+		if strings.Contains(passCheck.Detail, secret) {
+			t.Fatalf("policy_env pass detail leaked secret %q: %+v", secret, passCheck)
+		}
+	}
+
+	// Full doctor CLI path with real environment variables set/unset.
+	t.Setenv("GITHUB_TOKEN", ghVal)
+	t.Setenv("WEBHOOK_SECRET", secretVal)
+	t.Setenv("WEBHOOK_AUTH", authVal)
+	if err := os.Unsetenv("WEBHOOK_AUTH"); err != nil {
+		t.Fatal(err)
+	}
+
+	const adminToken = "doctor-gh-wh-token"
+	srvURL, caPath, _ := startTestBoledTLS13(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+adminToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "linux", Version: "0.1.4"})
+		case "/v2/gate/connectors":
+			_ = json.NewEncoder(w).Encode(client.ConnectorsResponse{})
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-1"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	gateURL := startLocalTCPListener(t)
+	baseArgs := []string{
+		"doctor", "--remote", srvURL, "--ca-cert", caPath, "--token", adminToken,
+		"--gate-url", gateURL, "--policy", policyPath, "--json",
+	}
+
+	var out, errBuf bytes.Buffer
+	err := run(context.Background(), baseArgs, &out, &errBuf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("expected exitCodeError(1) for missing WEBHOOK_AUTH, got %v", err)
+	}
+	combined := out.String() + errBuf.String()
+	for _, secret := range []string{ghVal, secretVal, authVal} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("doctor output leaked secret %q", secret)
+		}
+	}
+	report := decodeDoctorReport(t, out.String())
+	pol := findDoctorCheck(t, report, "policy_env")
+	if pol.Status != doctorStatusFail || !strings.Contains(pol.Detail, "WEBHOOK_AUTH") {
+		t.Fatalf("unexpected policy_env check: %+v", pol)
+	}
+
+	t.Setenv("WEBHOOK_AUTH", authVal)
+	out.Reset()
+	errBuf.Reset()
+	if err := run(context.Background(), baseArgs, &out, &errBuf); err != nil {
+		t.Fatalf("doctor with all github/webhook env vars set err: %v", err)
+	}
+	combined = out.String() + errBuf.String()
+	for _, secret := range []string{ghVal, secretVal, authVal} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("doctor output leaked secret %q", secret)
+		}
+	}
+	report = decodeDoctorReport(t, out.String())
+	pol = findDoctorCheck(t, report, "policy_env")
+	if pol.Status != doctorStatusPass || !strings.Contains(pol.Detail, "3 referenced") {
+		t.Fatalf("unexpected policy_env pass check: %+v", pol)
+	}
+}
+
 func TestCLIDoctorPolicyEnv(t *testing.T) {
 	const (
 		presentName = "AION_DOCTOR_PRESENT_VAR"

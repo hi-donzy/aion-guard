@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -34,9 +36,11 @@ type PolicyFile struct {
 
 // PolicyConnectors defines optional declarative host-vault egress connectors.
 type PolicyConnectors struct {
-	Git   *PolicyGitConnector   `json:"git,omitempty"`
-	SSH   *PolicySSHConnector   `json:"ssh,omitempty"`
-	Email *PolicyEmailConnector `json:"email,omitempty"`
+	Git     *PolicyGitConnector     `json:"git,omitempty"`
+	SSH     *PolicySSHConnector     `json:"ssh,omitempty"`
+	Email   *PolicyEmailConnector   `json:"email,omitempty"`
+	GitHub  *PolicyGitHubConnector  `json:"github,omitempty"`
+	Webhook *PolicyWebhookConnector `json:"webhook,omitempty"`
 }
 
 // PolicyGitConnector configures the Gate git connector.
@@ -73,6 +77,26 @@ type PolicyEmailConnector struct {
 	SensitiveKeywords []string `json:"sensitive_keywords,omitempty"`
 }
 
+// PolicyGitHubConnector configures the Gate GitHub connector.
+type PolicyGitHubConnector struct {
+	APIBaseURL     string   `json:"api_base_url,omitempty"`
+	AllowedRepos   []string `json:"allowed_repos"`
+	Token          string   `json:"token,omitempty"`
+	DefaultTaint   int      `json:"default_taint,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
+}
+
+// PolicyWebhookConnector configures the Gate webhook connector.
+type PolicyWebhookConnector struct {
+	AllowedURLPrefixes []string `json:"allowed_url_prefixes"`
+	AllowedMethods     []string `json:"allowed_methods,omitempty"`
+	Secret             string   `json:"secret,omitempty"`
+	AuthHeader         string   `json:"auth_header,omitempty"`
+	AuthToken          string   `json:"auth_token,omitempty"`
+	DefaultTaint       int      `json:"default_taint,omitempty"`
+	TimeoutSeconds     int      `json:"timeout_seconds,omitempty"`
+}
+
 // ConnectorNames returns the names of configured connectors in deterministic order.
 func (p PolicyFile) ConnectorNames() []string {
 	if p.Connectors == nil {
@@ -87,6 +111,12 @@ func (p PolicyFile) ConnectorNames() []string {
 	}
 	if p.Connectors.Email != nil {
 		names = append(names, "email")
+	}
+	if p.Connectors.GitHub != nil {
+		names = append(names, "github")
+	}
+	if p.Connectors.Webhook != nil {
+		names = append(names, "webhook")
 	}
 	return names
 }
@@ -225,7 +255,189 @@ func (p PolicyFile) validateConnectors(checkEnv bool) error {
 			}
 		}
 	}
+	if gh := p.Connectors.GitHub; gh != nil {
+		if !hasNonEmptyEntry(gh.AllowedRepos) {
+			return fmt.Errorf("policy connectors.github: allowed_repos must be non-empty")
+		}
+		for i, repo := range gh.AllowedRepos {
+			if !validGitHubRepo(repo) {
+				return fmt.Errorf("policy connectors.github.allowed_repos[%d]: must be a strict owner/repo name", i)
+			}
+		}
+		if gh.APIBaseURL != "" {
+			if err := validateStrictHTTPSPrefixURL(gh.APIBaseURL); err != nil {
+				return fmt.Errorf("policy connectors.github.api_base_url: %w", err)
+			}
+		}
+		if gh.DefaultTaint < 0 {
+			return fmt.Errorf("policy connectors.github: default_taint must be >= 0")
+		}
+		if gh.TimeoutSeconds < 0 {
+			return fmt.Errorf("policy connectors.github: timeout_seconds must be >= 0")
+		}
+		if strings.TrimSpace(gh.Token) != "" {
+			if err := validateSecretValue(gh.Token, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.github.token: %w", err)
+			}
+		}
+	}
+	if wh := p.Connectors.Webhook; wh != nil {
+		if !hasNonEmptyEntry(wh.AllowedURLPrefixes) {
+			return fmt.Errorf("policy connectors.webhook: allowed_url_prefixes must be non-empty")
+		}
+		for i, prefix := range wh.AllowedURLPrefixes {
+			if err := validateStrictHTTPSPrefixURL(prefix); err != nil {
+				return fmt.Errorf("policy connectors.webhook.allowed_url_prefixes[%d]: %w", i, err)
+			}
+		}
+		seenMethods := make(map[string]bool, len(wh.AllowedMethods))
+		for i, method := range wh.AllowedMethods {
+			if !webhookAllowedMethods[method] {
+				return fmt.Errorf("policy connectors.webhook.allowed_methods[%d]: must be one of GET, POST, PUT, PATCH", i)
+			}
+			if seenMethods[method] {
+				return fmt.Errorf("policy connectors.webhook.allowed_methods[%d]: duplicate method %s", i, method)
+			}
+			seenMethods[method] = true
+		}
+		hasAuthHeader := strings.TrimSpace(wh.AuthHeader) != ""
+		hasAuthToken := strings.TrimSpace(wh.AuthToken) != ""
+		if hasAuthHeader != hasAuthToken {
+			return fmt.Errorf("policy connectors.webhook: auth_header and auth_token must be configured together")
+		}
+		if hasAuthHeader {
+			if !validHTTPTokenName(wh.AuthHeader) {
+				return fmt.Errorf("policy connectors.webhook.auth_header: must be a valid HTTP token header name")
+			}
+			if isForbiddenAuthHeader(wh.AuthHeader) {
+				return fmt.Errorf("policy connectors.webhook.auth_header: header %q is forbidden", wh.AuthHeader)
+			}
+		}
+		if wh.DefaultTaint < 0 {
+			return fmt.Errorf("policy connectors.webhook: default_taint must be >= 0")
+		}
+		if wh.TimeoutSeconds < 0 {
+			return fmt.Errorf("policy connectors.webhook: timeout_seconds must be >= 0")
+		}
+		if strings.TrimSpace(wh.Secret) != "" {
+			if err := validateSecretValue(wh.Secret, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.webhook.secret: %w", err)
+			}
+		}
+		if strings.TrimSpace(wh.AuthToken) != "" {
+			if err := validateSecretValue(wh.AuthToken, checkEnv); err != nil {
+				return fmt.Errorf("policy connectors.webhook.auth_token: %w", err)
+			}
+		}
+	}
 	return nil
+}
+
+var (
+	githubRepoPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	webhookAllowedMethods = map[string]bool{
+		"GET":   true,
+		"POST":  true,
+		"PUT":   true,
+		"PATCH": true,
+	}
+)
+
+func validGitHubRepo(repo string) bool {
+	if !githubRepoPattern.MatchString(repo) {
+		return false
+	}
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok {
+		return false
+	}
+	if owner == "." || owner == ".." || name == "." || name == ".." {
+		return false
+	}
+	return true
+}
+
+// validateStrictHTTPSPrefixURL validates a strict https:// URL or prefix.
+// It rejects userinfo, queries, fragments, dot-segments, double slashes in the
+// path, encoded delimiters, backslashes, whitespace, and control characters.
+func validateStrictHTTPSPrefixURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("URL must not be empty")
+	}
+	if raw != strings.TrimSpace(raw) {
+		return fmt.Errorf("URL must not contain leading or trailing whitespace")
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x20 || c == 0x7f || c == ' ' {
+			return fmt.Errorf("URL must not contain whitespace or control characters")
+		}
+	}
+	if !strings.HasPrefix(raw, "https://") {
+		return fmt.Errorf("URL must use the https:// scheme")
+	}
+	if strings.Contains(raw, `\`) {
+		return fmt.Errorf("URL must not contain backslashes")
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("URL must not contain a query string or fragment")
+	}
+	lower := strings.ToLower(raw)
+	for _, encoded := range []string{"%2e", "%2f", "%5c", "%25", "%00"} {
+		if strings.Contains(lower, encoded) {
+			return fmt.Errorf("URL must not contain encoded delimiters or dot segments")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("URL is malformed")
+	}
+	if u.Scheme != "https" || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("URL must include an https host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("URL must not contain userinfo credentials")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("URL must not contain a query string, fragment, or opaque part")
+	}
+	if strings.Contains(u.Path, "//") {
+		return fmt.Errorf("URL path must not contain //")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("URL path must not contain dot segments")
+		}
+	}
+	return nil
+}
+
+func validHTTPTokenName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isForbiddenAuthHeader(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "host", "content-length", "transfer-encoding", "connection":
+		return true
+	}
+	return strings.HasPrefix(lower, "x-aionos-")
 }
 
 var reservedEnvVars = map[string]bool{

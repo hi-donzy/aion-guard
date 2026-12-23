@@ -83,7 +83,9 @@ type ConnectorSummary struct {
 	Source           string   `json:"source"`
 	AllowedTargets   []string `json:"allowed_targets,omitempty"`
 	AllowedBranches  []string `json:"allowed_branches,omitempty"`
+	AllowedMethods   []string `json:"allowed_methods,omitempty"`
 	ReadOnlyPrefixes []string `json:"read_only_prefixes,omitempty"`
+	APIBaseURL       string   `json:"api_base_url,omitempty"`
 	HasCredentials   bool     `json:"has_credentials"`
 	SMTPHost         string   `json:"smtp_host,omitempty"`
 	SMTPPort         int      `json:"smtp_port,omitempty"`
